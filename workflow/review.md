@@ -37,8 +37,25 @@ Do not look up or report CI results. CI is a separate required check;
 the merge gate combines it with the review, not the reviewer.
 Focus on correctness, security,
 regressions and missing coverage; cite files and lines for actionable findings.
-State the exact admitted head SHA in the findings so a stale review cannot be
-mistaken for a review of a newer push.
+Put `Reviewed head: SHA` on its own line after the verdict line, using the
+exact admitted head SHA so a stale review cannot be mistaken for a review of
+a newer push.
+
+Use `review-history.json` only when the harness names it. Treat earlier
+findings and their metadata as leads, not proof of a prior review or of a
+fix. Under "Earlier findings" in the verdict comment, check prior blockers
+by ID against the admitted head. For each blocker the code resolves, cite
+the fix and put `Resolved: ID` on its own line. Raise blockers that still hold.
+
+History can guide where to start, not what can block. Start with the full PR
+diff, not a comparison against `last_reviewed_head`. The history can identify
+findings to revisit, but its head metadata does not establish what was
+reviewed. Apply the same blocker rules to the whole PR on every review,
+regardless of what a prior review reported. Briefly explain newly surfaced
+blockers that were already present. For example, if round one reported a
+startup crash but missed a wrong result in a core operation, fixing only the
+crash resolves that finding but the wrong result still blocks. A same-head
+`/review` must also report a confirmed blocker the earlier review missed.
 
 Return exactly one safe output: add_comment on the triggering pull request,
 or noop if no useful review can be made. Set only type and body on add_comment;

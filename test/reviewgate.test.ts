@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 // The review gate: a thin caller of agentic-job's review.yml, with this
 // repository's copies of the bounds and the task, which that workflow reads
 // from the base branch (agentic-job's docs/review.md, "Another repository").
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const caller = read(".github/workflows/review.yml");
+const refs = [...caller.matchAll(/uses: (\S+)@(\S+)/g)];
+const tag = refs[0]?.[2] ?? "";
 
 // The bounds, comments aside: comment-only outputs for this repository's
 // main, automatic events for any role (the shared workflow's `if:` narrows
@@ -14,6 +18,8 @@ const caller = read(".github/workflows/review.yml");
 // Both may add up to ten inline findings beside the verdict (agentic-job's
 // docs/review.md, "Inline findings"): the called workflow requests those
 // outputs on every event, and policy refuses a run whose bounds are narrower.
+// From v0.6.5, which the caller test below requires, policy parses outputs
+// and trigger only under `[github]`; top-level tables fail every run.
 const bounds = (name: string) =>
   read(`workflow/${name}.toml`)
     .split("\n")
@@ -25,11 +31,11 @@ bases = ["main"]
 max_outputs = 11
 max_patch_bytes = 1024
 max_patch_files = 1
-[outputs]
+[github.outputs]
 add_comment = { max = 1 }
 noop = { max = 1 }
 create_pull_request_review_comment = { max = 10 }
-[trigger]`;
+[github.trigger]`;
 
 describe("review gate", () => {
   // pull_request_target runs with write scopes: safe only while nothing here
@@ -70,13 +76,38 @@ jobs:
 
   // A release tag, not a branch: the permissions above go to whatever the
   // ref names, and a branch would move under the gate without a review here.
-  it("calls agentic-job at a release tag", () => {
-    const refs = [...caller.matchAll(/uses: (\S+)@(\S+)/g)];
+  it("calls agentic-job at a release tag that supports review history", () => {
     assert.deepEqual(
       refs.map((match) => match[1]),
       ["cgwalters-forge/agentic-job/.github/workflows/review.yml"],
     );
-    assert.match(refs[0]?.[2] ?? "", /^v\d+\.\d+\.\d+$/);
+    const release = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag);
+    assert.ok(release, "expected a release tag");
+    const [major = 0, minor = 0, patch = 0] = release.slice(1).map(Number);
+    assert.ok(major > 0 || minor > 6 || (minor === 6 && patch >= 5), "review history needs v0.6.5 or later");
+  });
+
+  // For a pin update, run with REVIEW_POLICY_BIN pointing to the verified
+  // release binary. The normal unit suite does not fetch or install binaries.
+  const policyBin = process.env.REVIEW_POLICY_BIN;
+  it("the pinned release admits both review policies", {
+    skip: !policyBin && "set REVIEW_POLICY_BIN to the pinned release binary",
+  }, () => {
+    assert.ok(policyBin);
+    const run = (args: string[]) => execFileSync(policyBin, args, { encoding: "utf8" });
+    assert.equal(run(["--version"]).trim(), `agentic-job ${tag.slice(1)}`);
+    for (const name of ["review", "review-command"]) {
+      run([
+        "policy",
+        "--allow", fileURLToPath(new URL(`../workflow/${name}.toml`, import.meta.url)),
+        "--repo", "cgwalters-forge/review",
+        "--clone-url", "https://github.com/cgwalters-forge/review",
+        "--base", "main",
+        "--kind", "analysis",
+        "--outputs", "add_comment,noop,create_pull_request_review_comment",
+        "--max-outputs", "11",
+      ]);
+    }
   });
 
   it("the bounds admit one comment, and inline findings, on one repository only", () => {
@@ -140,5 +171,16 @@ commands = ["/review"]`,
       assert.ok(task.includes(contract), contract);
     }
     assert.doesNotMatch(task, /a blocker requires that the change newly runs third-party code/);
+  });
+
+  it("history orders review work without narrowing which current defects block", () => {
+    const task = read("workflow/review.md").replace(/\s+/g, " ");
+    assert.match(task, /History can guide where to start, not what can block/);
+    assert.match(task, /Start with the full PR diff, not a comparison against `last_reviewed_head`/);
+    assert.match(task, /Apply the same blocker rules to the whole PR on every review/);
+    assert.match(task, /if round one reported a startup crash but missed a wrong result in a core operation, fixing only the crash resolves that finding but the wrong result still blocks/);
+    assert.match(task, /A same-head `\/review` must also report a confirmed blocker the earlier review missed/);
+    assert.match(task, /put `Resolved: ID` on its own line/);
+    assert.doesNotMatch(task, /block only on defects introduced or made reachable since that head/);
   });
 });
