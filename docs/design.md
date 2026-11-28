@@ -13,7 +13,45 @@ The listener admits one client and `session/new` returns its existing session;
 there is no fresh-conversation control or retry of a consumed destination.
 Prior text remains visibly ended, separated by provider even when another
 attachment fails; it is not evidence of recovered agent context. An unsent draft
-must be cleared or copied before changing providers.
+must be cleared or copied before changing providers. The page warns before
+unload while the configured listener is attached.
+
+The direct tailnet drawer uses replay and status polling when the bridge
+returns a cursor from `session/new`. Older bridges return only a session ID:
+the drawer can still attach, but Disconnect or closing the page ends the
+session, so it warns before unloading and does not automatically reattach.
+
+Replay-capable bridges follow agentic-job's session wire contract
+([specs/session.md](https://github.com/cgwalters-forge/agentic-job/blob/main/specs/session.md)).
+It keeps a cursor for the run attempt and ACP session, asking for history
+after it (0 on first attach). Replay arrives before the attach response;
+the drawer buffers only a bounded batch and verifies it against the
+response before drawing. If history cannot fit or is no longer available,
+the transcript marks the gap instead of repeatedly requesting the same
+data. Replay leaves room for live replies. If the ACP session ID changes,
+the drawer stops retrying and asks before replacing the transcript.
+
+After a drop the drawer refreshes the pinned run and retries, 2 s apart
+and up to 30 times. It checks `_session/status` before enabling Send and
+periodically thereafter to detect silent drops. A prompt interrupted by a
+drop is not resent. End session closes with code 1000; Leave and closing the
+tab only drop the connection, with an unload prompt only for an unsent
+draft. Until `session/new` confirms replay, Leave asks first, since a bridge
+without replay ends the session once its client goes. While an attached turn is running, Cancel turn and End session remain
+available, but Send waits for idle. Before an initial attach, the drawer
+backs off for up to 30 minutes because older bridges may not serve until
+their first turn ends.
+
+Live replay requires a workflow that permits listening sessions and runs a
+bridge with replay and status support. The configured tracker `session.yml`
+requests `session: true`, which its shared wrapper currently refuses. The
+wire contract alone does not make replay available from the default source.
+
+On a rerun the drawer uses a published endpoint with a link to the current
+attempt, or a run-only link in a comment created or edited since the attempt
+started. Another attempt's derived name (`agentic-job-ID-ATTEMPT`), which an
+edit may leave in place, never counts; a custom host name left in an edited
+comment can't be told apart from the current one.
 
 Tracks
 [cgwalters-bot/cgwalters-bot#8](https://github.com/cgwalters-bot/cgwalters-bot/issues/8)

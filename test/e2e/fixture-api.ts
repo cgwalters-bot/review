@@ -134,9 +134,13 @@ export function fixtureResponse(data: FixtureData, method: string, pathname: str
   }
   if (pathname === "/repos/cgwalters-forge/tracker/actions/workflows/poll.yml/runs") return { total_count: 0, workflow_runs: [] };
   // One chat session run whose agent job is on the tailnet; the browser test answers its socket.
-  if (pathname === "/repos/cgwalters-forge/tracker/actions/workflows/session.yml/runs") return { workflow_runs: [{ id: SESSION_RUN, run_attempt: 1, status: "in_progress", display_title: "Operator session (claude)", created_at: new Date(now - 60_000).toISOString(), actor: { login: "cgwalters" } }] };
+  const sessionPath = `/repos/cgwalters-forge/tracker/actions/runs/${SESSION_RUN}`;
+  if (pathname === sessionPath || pathname === "/repos/cgwalters-forge/tracker/actions/workflows/session.yml/runs") {
+    const session = { id: SESSION_RUN, run_attempt: 1, status: "in_progress", display_title: "Operator session (claude)", created_at: new Date(now - 60_000).toISOString(), actor: { login: "cgwalters" } };
+    return pathname === sessionPath ? session : { workflow_runs: [session] };
+  }
   if (pathname === "/repos/cgwalters-forge/tracker/issues/728") return { comments: 1 };
-  if (pathname === `/repos/cgwalters-forge/tracker/actions/runs/${SESSION_RUN}/jobs`) {
+  if (pathname === `${sessionPath}/jobs` || pathname === `${sessionPath}/attempts/1/jobs`) {
     return { jobs: [{ name: "run / agent", status: "in_progress", steps: [{ name: TAILNET_STEP, status: "completed", conclusion: "success" }, { name: "Run task", status: "in_progress", conclusion: null, started_at: new Date(now - 30_000).toISOString() }] }] };
   }
   // Live agents: the same runs answer every status query; the app keeps each once.

@@ -50,7 +50,8 @@ export function sessionDispatchPanel(gh: GitHub, config: SessionDispatchConfig, 
   let cleanup = () => {};
   let disposed = false;
   return {
-    open(item) { open(item); }, attached: () => false, useGitHub(next) { gh = next; },
+    // Never attached, so never kept past a rejected sign-in to suspend.
+    open(item) { open(item); }, attached: () => false, suspend() {}, useGitHub(next) { gh = next; },
     dispose() { disposed = true; cleanup(); },
     mount(slot) {
       if (disposed) return;

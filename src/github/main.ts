@@ -295,10 +295,11 @@ let viewClosed = false;
 
 /**
  * A chat still attached when GitHub rejected the token. It doesn't use the
- * token, and closing it would end the session run, so it stays up and the
- * next sign-in takes it over.
+ * token, and closing it would end the session run, so it stays connected
+ * but suspended until the operator's next sign-in takes it over.
  */
 let keptChat: ChatPanel | undefined;
+let keptChatDraft = "";
 
 function showMain(node: Node): void {
   if (viewClosed) return;
@@ -1831,8 +1832,13 @@ function rejected(state: State): Promise<void> {
     state.closed = true;
     state.stopService?.();
     for (const d of state.itemDispatch?.values() ?? []) d.stopped = true;
-    if (state.chat?.attached()) keptChat = state.chat;
-    else state.chat?.dispose();
+    if (state.chat?.attached()) {
+      keptChat = state.chat;
+      keptChat.suspend();
+    } else if (state.chat) {
+      keptChatDraft = state.chat.draft?.() ?? "";
+      state.chat.dispose();
+    }
     viewClosed = true;
     state.poller.close();
     clearInterval(state.metaTicker);
@@ -2070,11 +2076,13 @@ function showCapture(state: State): void {
     keptChat.useGitHub(state.gh);
     state.chat = keptChat;
   } else {
+    const draft = keptChat?.draft?.() ?? keptChatDraft;
     keptChat?.dispose();
     state.chat = chatPanel(state.gh);
-    state.chat?.mount(byId("chat"));
+    state.chat?.mount(byId("chat"), draft);
   }
   keptChat = undefined;
+  keptChatDraft = "";
   paintInbox(state, false);
 }
 
