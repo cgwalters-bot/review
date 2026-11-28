@@ -360,13 +360,19 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   test.skip(!!LIVE_TOKEN, "the session socket is answered here, from fixtures only");
   problems = await serve(page);
   // The session bridge: ACP over the socket, answering a prompt with the proposals.
+  let running = true;
   await page.routeWebSocket(SESSION_ENDPOINT, (ws) => ws.onMessage((text) => {
     const m = JSON.parse(String(text));
     const reply = (result: unknown) => ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }));
+    const update = (cursor: number, text: string) => ws.send(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: "session", _meta: { botHarness: { cursor } }, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } }));
     if (m.method === "initialize") reply({ protocolVersion: 1 });
-    else if (m.method === "session/new") reply({ sessionId: "session" });
+    else if (m.method === "session/new") {
+      update(1, "x".repeat(512 * 1024)); // Frame overhead puts the replay above the browser limit.
+      reply({ sessionId: "session", _meta: { botHarness: { cursor: 1 } } });
+    } else if (m.method === "_session/status" && m.params.sessionId === "session") reply({ running });
     else if (m.method === "session/prompt") {
-      ws.send(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: PROPOSALS } } } }));
+      update(2, PROPOSALS);
       reply({ stopReason: "end_turn" });
     }
   }));
@@ -376,7 +382,14 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   await page.getByRole("button", { name: "Start a chat", exact: true }).first().click();
   const chat = page.getByRole("region", { name: "Session chat" });
   await chat.getByRole("button", { name: "Attach", exact: true }).click();
+  await expect(chat.getByText("Attached; waiting for the agent's turn to finish…")).toBeVisible();
+  await expect(chat.getByRole("button", { name: "Leave", exact: true })).toBeEnabled();
+  await expect(chat.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+  await expect(chat.getByRole("button", { name: "Cancel turn", exact: true })).toBeEnabled();
+  await expect(chat.getByRole("button", { name: "End session", exact: true })).toBeEnabled();
+  running = false;
   await expect(chat.locator(".chat-state")).toHaveText("connected");
+  await expect(chat.getByText("Some session output is unavailable here.", { exact: false })).toBeVisible();
   await chat.getByRole("textbox", { name: "Prompt" }).fill("Anything to close?");
   await chat.getByRole("button", { name: "Send", exact: true }).click();
   const cards = chat.locator(".chat-proposal");
@@ -391,4 +404,23 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   await page.waitForTimeout(SETTLE_MS);
   await page.screenshot({ path: `${SCREENSHOT_DIR}/chat-${test.info().project.name}.png` });
   expect(problems).toEqual([]);
+
+  const draft = chat.getByRole("textbox", { name: "Prompt" });
+  await draft.fill("Unsent draft");
+  await chat.getByRole("button", { name: "Leave", exact: true }).click();
+  await page.route(/\/actions\/workflows\/session\.yml\/runs\?/, (route) => route.fulfill({ status: 401, json: { message: "Bad credentials" } }), { times: 1 });
+  await chat.getByRole("button", { name: "Check", exact: true }).click();
+  await expect(page.locator(".signin .warn")).toContainText("expired or was revoked");
+  await page.route(`${API}/user`, (route) => route.fulfill({ status: 401, json: { message: "Bad credentials" } }), { times: 1 });
+  const rejectedForm = await page.locator(".signin").elementHandle();
+  await page.locator(".signin input[type=password]").fill(`${FIXTURE_TOKEN}invalid`);
+  await page.locator(".signin button[type=submit]").click();
+  await rejectedForm.waitForElementState("hidden");
+  await expect(page.locator(".signin .warn")).toContainText("expired or was revoked");
+  await page.locator(".signin input[type=password]").fill(FIXTURE_TOKEN);
+  await page.locator(".signin button[type=submit]").click();
+  await expect(draft).toBeVisible();
+  await expect(draft).toHaveValue("Unsent draft");
+  await expect(cards).toHaveCount(0);
+  expect(problems.filter((p) => !p.includes("401"))).toEqual([]);
 });

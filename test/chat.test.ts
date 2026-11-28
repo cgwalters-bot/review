@@ -30,19 +30,46 @@ const statusComment = (id: number) => ({ ...endpointComment(id), body: `Context:
 const itemPublication = (id = RUN, ref = ITEM.ref) => ({ user: { login: "cgwalters" }, body: `Context: ${ref}.\n\nSession: https://github.com/cgwalters-forge/tracker/actions/runs/${id}` });
 const published = `wss://agentic-job-${RUN}-1.tailf2eb8.ts.net/`;
 const ATTACH_TIMEOUT = 300;
-const FAST: Partial<ChatTiming> = { pollMs: 1, pollMaxMs: 2, retryMs: 1, retryMaxMs: 2, startLimitMs: 5_000, appearLimitMs: 5_000, waitLimitMs: 5_000, openTimeoutMs: 1_000, attachTimeoutMs: ATTACH_TIMEOUT };
+const FAST: Partial<ChatTiming> = { pollMs: 1, pollMaxMs: 2, startLimitMs: 5_000, appearLimitMs: 5_000, openTimeoutMs: 1_000, attachTimeoutMs: ATTACH_TIMEOUT, startupRetryMs: 1, startupRetryMaxMs: 4, reattachMs: 1, statusMs: 1 };
 
+/**
+ * The bridge's side: `latest` is the cursor session/new reports, `offer` a
+ * cursor it refuses any other `since` for, and `status` the turn states
+ * _session/status reports in turn, then idle.
+ */
 class MockServer extends EventTarget {
   onmessage: ((e: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((e: { code?: number | undefined }) => void) | null = null;
   sent: any[] = [];
-  close() { this.onclose?.(); }
+  sessionId = "session";
+  latest: number | undefined = 0;
+  offer: number | undefined;
+  status: boolean[] = [];
+  replay: (() => void) | undefined;
+  close(code?: number) { this.onclose?.({ code }); }
   send(text: string) {
     const m = JSON.parse(text); this.sent.push(m);
     if (!m.id) return;
-    queueMicrotask(() => this.emit({ jsonrpc: "2.0", id: m.id, result: m.method === "initialize" ? { protocolVersion: 1 } : m.method === "session/new" ? { sessionId: "session" } : { stopReason: "end_turn" } }));
+    if (m.method === "_session/status" && (this.latest === undefined || m.params.sessionId !== this.sessionId)) {
+      queueMicrotask(() => this.emit({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "Unknown method" } }));
+      return;
+    }
+    if (m.method === "session/new" && this.offer !== undefined && m.params._meta.botHarness.since !== this.offer) {
+      queueMicrotask(() => this.emit({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "cursor not kept", data: { since: this.offer } } }));
+      return;
+    }
+    queueMicrotask(() => {
+      if (m.method === "session/new") this.replay?.();
+      this.emit({ jsonrpc: "2.0", id: m.id, result: m.method === "initialize" ? { protocolVersion: 1 }
+        : m.method === "session/new" ? { sessionId: this.sessionId, ...(this.latest === undefined ? {} : { _meta: { botHarness: { cursor: this.latest } } }) }
+        : m.method === "_session/status" ? { running: this.status.shift() ?? false } : { stopReason: "end_turn" } });
+    });
   }
   emit(m: unknown) { this.onmessage?.({ data: JSON.stringify(m) }); }
+  /** A numbered agent message, as the bridge sends it. */
+  say(cursor: number, text: string, sessionId = this.sessionId) {
+    this.emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId, _meta: { botHarness: { cursor } }, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+  }
 }
 
 /**
@@ -58,6 +85,8 @@ class MockSocket extends MockServer {
   closed = false;
   /** Refuse prompts, as the bridge does while a turn runs. */
   busy = false;
+  ignore = "";
+  silent = false;
   readonly url: string;
   readonly mode: Mode;
   constructor(url: string, mode: Mode) {
@@ -70,10 +99,11 @@ class MockSocket extends MockServer {
       if (mode === "drop") queueMicrotask(() => this.close());
     });
   }
-  override close() { if (this.closed) return; this.closed = true; super.close(); }
+  closeCode: number | undefined;
+  override close(code?: number) { if (this.closed) return; this.closed = true; this.closeCode = code; if (!this.silent) super.close(code); }
   override send(text: string) {
     const m = JSON.parse(text);
-    if (this.mode === "hang") { this.sent.push(m); return; }
+    if (this.mode === "hang" || m.method === this.ignore) { this.sent.push(m); return; }
     if (this.busy && m.method === "session/prompt") { this.sent.push(m); queueMicrotask(() => this.emit({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "a turn is running" } })); return; }
     super.send(text);
   }
@@ -120,9 +150,13 @@ it("configured providers attach only on choice without claiming a fresh conversa
   const button = (text: string) => [...slot.querySelectorAll("button")].find((b) => b.textContent === text)!;
   assert.equal(button("New session"), undefined);
   assert.equal(sockets[0]!.sent.filter((m) => m.method === "session/new").length, 1);
+  assert.deepEqual(sockets[0]!.sent.find((m) => m.method === "session/new").params, { cwd: "/", mcpServers: [] }, "no replay through the service bridge");
   assert.match(slot.textContent!, /existing conversation/);
+  const unload = () => win.dispatchEvent(new win.Event("beforeunload", { cancelable: true }));
+  assert.equal(unload(), false, "warn before dropping a non-reattachable session");
   sockets[0]!.emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Retain this transcript" } } } });
   sockets[0]!.onerror?.(); await tick();
+  assert.equal(unload(), true);
   assert.match(slot.textContent!, /Session ended.*session server restarted/);
   assert.match(slot.querySelector(".chat-log")!.textContent!, /Retain this transcript/);
   assert.equal(slot.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled, true);
@@ -171,7 +205,7 @@ it("a failed configured provider switch retains the ended transcript", async () 
   panel.dispose(); slot.remove();
 });
 
-interface Run { id: number; run_attempt: number; status: string; display_title: string; created_at: string; actor: { login: string } }
+interface Run { id: number; run_attempt: number; status: string; display_title: string; created_at: string; run_started_at?: string; actor: { login: string } }
 const run = (status: string, id = RUN, run_attempt = 1): Run => ({ id, run_attempt, status, display_title: "Operator session (claude)", created_at: new Date().toISOString(), actor: { login: "cgwalters" } });
 
 type Answer = { status: number; body?: unknown };
@@ -202,8 +236,10 @@ const jobsBody = (joined: Joined) => ({
  * GitHub with a mutable tracker: its session runs, #728's comments, the
  * dispatch answers in turn, and whether the runs' agent jobs joined the tailnet.
  */
-function tracker(runs: Run[] = [], comments: { user: { login: string } | null; body: string }[] = [], dispatch: Answer[] = [{ status: 204 }]) {
-  const world = { runs, comments, dispatch, onDispatch: () => {}, failRuns: 0, joined: "yes" as Joined, private: false };
+type Publication = { user: { login: string } | null; body: string; created_at?: string; updated_at?: string };
+
+function tracker(runs: Run[] = [], comments: Publication[] = [], dispatch: Answer[] = [{ status: 204 }]) {
+  const world = { runs, unlisted: [] as Run[], comments, dispatch, onDispatch: () => {}, failRuns: 0, joined: "yes" as Joined, private: false, cancelStatus: 202 };
   let posts = 0;
   const { fetchImpl, calls } = scriptedFetch((method, url) => {
     if (method === "POST" && url.endsWith("/actions/workflows/session.yml/dispatches")) {
@@ -215,26 +251,29 @@ function tracker(runs: Run[] = [], comments: { user: { login: string } | null; b
       world.comments.push({ user: { login: "cgwalters" }, body: (calls.at(-1)!.body as { body: string }).body });
       return { status: 201, body: {} };
     }
-    if (method === "POST" && url.endsWith("/cancel")) return { status: 202 };
+    if (method === "POST" && url.endsWith("/cancel")) return { status: world.cancelStatus, body: { message: "Cancel denied" } };
     if (method !== "GET") return undefined;
     if (url.endsWith("/repos/public/project")) return { body: { private: world.private } };
-    if (url.includes("/actions/workflows/session.yml/runs?") && world.failRuns > 0) { world.failRuns--; return { status: 500, body: { message: "Server Error" } }; }
+    const pinned = url.match(/\/actions\/runs\/(\d+)$/);
+    if (pinned && world.failRuns > 0) { world.failRuns--; return { status: 500, body: { message: "Server Error" } }; }
+    const byId = (id: string) => [...world.runs, ...world.unlisted].find((r) => r.id === Number(id));
+    if (pinned) return { body: byId(pinned[1]!) ?? run("completed", Number(pinned[1])) };
     if (url.includes("/actions/workflows/session.yml/runs?")) return { body: { workflow_runs: world.runs } };
     if (url.endsWith("/issues/728")) return { body: { comments: world.comments.length } };
     if (url.includes("/issues/728/comments?")) return { body: world.comments };
-    const jobs = url.match(/\/actions\/runs\/(\d+)\/jobs\?/);
+    const jobs = url.match(/\/actions\/runs\/(\d+)(?:\/attempts\/\d+)?\/jobs\?/);
     // A run that hasn't started has no agent job yet.
-    if (jobs) return { body: jobsBody(world.runs.find((r) => r.id === Number(jobs[1]))?.status === "in_progress" ? world.joined : "unlisted") };
+    if (jobs) return { body: jobsBody(byId(jobs[1]!)?.status === "in_progress" ? world.joined : "unlisted") };
     return undefined;
   });
   const gh = new GitHub(async () => "secret-token", fetchImpl);
   return { world, calls, gh, dispatches: () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/dispatches")) };
 }
 
-function mount(gh: GitHub, modes: Mode[] = [], timing: Partial<ChatTiming> = {}) {
+function mount(gh: GitHub, modes: Mode[] = [], timing: Partial<ChatTiming> = {}, prepare: (s: MockSocket, i: number) => void = () => {}) {
   const sockets: MockSocket[] = [];
   const opened: number[] = [];
-  const socketFactory = (url: string) => { const s = new MockSocket(url, modes[sockets.length] ?? "ok"); sockets.push(s); opened.push(performance.now()); return s as unknown as WebSocket; };
+  const socketFactory = (url: string) => { const s = new MockSocket(url, modes[sockets.length] ?? "ok"); prepare(s, sockets.length); sockets.push(s); opened.push(performance.now()); return s as unknown as WebSocket; };
   const panel = chatPanel(gh, { config: live, socketFactory, timing: { ...FAST, ...timing } })!;
   const slot = document.createElement("div");
   document.body.append(slot);
@@ -274,6 +313,7 @@ it("finds live runs and their endpoints from the publisher, or the agent job's n
     { name: "no runs", runs: [], want: [] },
     { name: "only completed runs", runs: [run("completed")], want: [] },
     { name: "the wrapper's status comment", runs: [run("in_progress")], comments: [statusComment(RUN)], want: [{ id: RUN, endpoint: published }] },
+    { name: "the published path wins over the derived root", runs: [run("in_progress")], comments: [{ ...statusComment(RUN), body: statusComment(RUN).body.replace(published, `${published}acp`) }], want: [{ id: RUN, endpoint: `${published}acp` }] },
     { name: "queued, nothing published", runs: [run("queued")], want: [{ id: RUN }] },
     { name: "held as waiting, published, the jobs don't say", runs: [run("waiting")], comments: [statusComment(RUN)], want: [{ id: RUN, endpoint: published }] },
     { name: "starting statuses count as live", runs: ["waiting", "pending", "requested"].map((s, i) => run(s, i + 1)), want: [{ id: 1 }, { id: 2 }, { id: 3 }] },
@@ -311,6 +351,58 @@ it("finds live runs and their endpoints from the publisher, or the agent job's n
   assert.ok(calls.some((c) => c.url.endsWith("/issues/728/comments?per_page=100&page=3")));
 });
 
+it("uses only endpoint publications bound to the rerun even without the standard join step", async () => {
+  const rerun = { ...run("in_progress", RUN, 2), created_at: "2026-11-01T12:00:00Z", run_started_at: "2026-11-02T12:00:00Z" };
+  const current = { ...statusComment(RUN), body: statusComment(RUN).body.replace(published, "wss://custom.tailf2eb8.ts.net/"), created_at: "2026-11-02T12:00:01Z" };
+  const stale = { ...statusComment(RUN), body: statusComment(RUN).body.replace(published, `${published}old-acp`), created_at: rerun.created_at, updated_at: current.created_at };
+  const rerunEndpoint = `wss://agentic-job-${RUN}-2.tailf2eb8.ts.net/acp`;
+  const previous = { ...current, body: current.body.replace(`/runs/${RUN}`, `/runs/${RUN}/attempts/1`) };
+  const explicit = { user: current.user, body: current.body.replace(`/runs/${RUN}`, `/runs/${RUN}/attempts/2`) };
+  // The original run-link comment, edited during the rerun to name its endpoint.
+  const edited = { ...current, created_at: rerun.created_at, updated_at: current.created_at };
+  const untouched = { ...current, created_at: rerun.created_at, updated_at: rerun.created_at };
+  for (const [comments, want] of [
+    [[stale, previous], undefined],
+    [[untouched], undefined],
+    [[edited], "wss://custom.tailf2eb8.ts.net/"],
+    [[{ ...stale, body: `${stale.body} Now wss://custom.tailf2eb8.ts.net/` }], "wss://custom.tailf2eb8.ts.net/"],
+    [[stale, current, previous], "wss://custom.tailf2eb8.ts.net/"],
+    [[stale, explicit], "wss://custom.tailf2eb8.ts.net/"],
+    [[{ ...edited, body: edited.body.replace("wss://custom.tailf2eb8.ts.net/", rerunEndpoint) }], rerunEndpoint],
+  ] as const) {
+    const { gh, world } = tracker([rerun], [...comments]);
+    world.joined = "unlisted";
+    const [found] = await findLiveRuns(gh, live);
+    assert.equal(found?.endpoint, want);
+    assert.deepEqual(found?.items, [ITEM.ref]);
+  }
+});
+
+it("binds a published endpoint to both the run and the attempt in its hostname", async () => {
+  const rerun = { ...run("in_progress", 100, 2), created_at: "2026-11-01T12:00:00Z", run_started_at: "2026-11-02T12:00:00Z" };
+  const host = (id: number, attempt: number) => `wss://agentic-job-${id}-${attempt}.tailf2eb8.ts.net/`;
+  const runLink = "https://github.com/cgwalters-forge/tracker/actions/runs/100/attempts/2";
+  // A comment for run 100's second attempt listing runs 101 and 100, in that order.
+  const listing = (...endpoints: string[]) => ({ user: { login: "cgwalters-bot" }, body: `Context: ${ITEM.ref}. [session](${runLink}) attaches at ${endpoints.join(" or ")}` });
+  const custom = "wss://custom.tailf2eb8.ts.net/";
+  for (const [comments, want] of [
+    [[listing(host(101, 2), host(100, 2))], host(100, 2)],
+    [[listing(host(101, 1), host(100, 2))], host(100, 2)],
+    [[listing(host(100, 1), host(100, 2))], host(100, 2)],
+    [[listing(host(101, 2), host(100, 1))], undefined],
+    [[listing(host(100, 1), custom)], custom],
+    [[listing(host(101, 2), custom)], undefined],
+    [[listing(custom, "wss://other.tailf2eb8.ts.net/")], undefined],
+    // An ambiguous newest publication doesn't fall back to an older one.
+    [[listing(custom), listing(host(101, 2), custom)], undefined],
+  ] as const) {
+    const { gh, world } = tracker([rerun], [...comments]);
+    world.joined = "unlisted";
+    const [found] = await findLiveRuns(gh, live);
+    assert.equal(found?.endpoint, want, comments.at(-1)!.body);
+  }
+});
+
 it("says where a live run is from its jobs' steps", async () => {
   const cases: { status: string; joined: Joined; want: RunStage }[] = [
     { status: "queued", joined: "unlisted", want: { phase: "queued" } },
@@ -327,27 +419,27 @@ it("says where a live run is from its jobs' steps", async () => {
     assert.deepEqual(found?.stage, c.want, `${c.status} ${c.joined}`);
   }
   const working = stageText({ status: "in_progress", stage: { phase: "working", since: TURN_STARTED } });
-  assert.match(working, /the agent is probably still on its first turn/i);
+  assert.match(working, /the agent job is on the tailnet/i);
   assert.ok(working.includes(`since ${TURN_CLOCK}`));
   assert.doesNotMatch(stageText({ status: "in_progress", stage: { phase: "working" } }), /since/);
   assert.match(stageText({ status: "queued", stage: { phase: "queued" } }), /queued/);
   assert.match(stageText({ status: "in_progress", stage: { phase: "joining" } }), /joining the tailnet/);
 });
 
-it("dials once, then backs off while the agent is on its first turn, saying so", async () => {
+it("backs off while a legacy bridge starts, independent of the replay recovery budget", async () => {
   const t = tracker([run("in_progress")], [statusComment(RUN)]);
-  const m = mount(t.gh, ["fail", "fail", "fail", "fail", "ok"], { retryMs: 20, retryMaxMs: 40 });
+  const m = mount(t.gh, ["fail", "fail", "fail", "fail", "ok"], { startupRetryMs: 10, startupRetryMaxMs: 20, reattachTries: 1 }, (s) => { s.latest = undefined; });
   await until("the live run", () => m.button(/Attach/)?.disabled === false);
-  assert.match(m.status(), /still on its first turn/);
+  assert.match(m.status(), /on the tailnet/);
   m.button(/Attach/).click();
-  await until("a failed attempt", () => m.sockets.length === 1 && /retrying in/.test(m.status()));
+  await until("a failed attempt", () => m.sockets.length === 1 && /Not served yet/.test(m.status()));
   assert.equal(m.state(), "waiting");
-  assert.match(m.status(), /Not served yet .*still on its first turn .*isn't an error/);
+  assert.match(m.status(), /Not served yet \(connection refused or not allowed\)/);
   await until("connected", () => m.state() === "connected");
   assert.equal(m.sockets.length, 5);
-  // Each wait doubles, up to retryMaxMs (a timer may fire a millisecond early).
+  // A timer may fire a millisecond early.
   const gaps = m.opened.slice(1).map((at, i) => at - m.opened[i]!);
-  for (const [i, min] of [20, 40, 40, 40].entries()) assert.ok(gaps[i]! >= min - 2, `gap ${i}: ${gaps[i]} < ${min}`);
+  for (const [i, gap] of gaps.entries()) assert.ok(gap >= (i === 0 ? 8 : 18), `gap ${i}: ${gap} did not back off`);
   m.panel.dispose();
 });
 
@@ -365,6 +457,22 @@ it("speaks ACP initialize/new/prompt/cancel and filters notifications", async ()
   server.emit({ jsonrpc: "2.0", id: 99, method: "session/request_permission", params: {} });
   assert.equal(server.sent.at(-1).error.code, -32601);
   server.close();
+});
+
+it("drops on an unreadable frame only while a prompt's reply may be in it", async () => {
+  const server = new MockServer(); const updates: unknown[] = []; const closes: (number | undefined)[] = [];
+  const client = new AcpClient(server as unknown as WebSocket, (u) => updates.push(u), (code) => closes.push(code),
+    { cursor: 0, sessionId: "", gap: () => updates.push("gap"), draw: () => {} });
+  await client.attach();
+  server.onmessage?.({ data: "x".repeat(513 * 1024) });
+  assert.deepEqual(updates, ["gap"], "a notification's hole is marked, not fatal");
+  assert.deepEqual(closes, []);
+  const real = server.send.bind(server);
+  server.send = (text: string) => { if (JSON.parse(text).method !== "session/prompt") real(text); };
+  const prompt = client.request("session/prompt", { sessionId: client.sessionId, prompt: [] });
+  server.onmessage?.({ data: "not json" });
+  await assert.rejects(prompt, /Session disconnected/);
+  assert.equal(closes.length, 1);
 });
 
 it("shows no session when nothing runs, without connecting", async () => {
@@ -409,7 +517,7 @@ for (const c of [
     t.world.comments.push(endpointComment(RUN));
     await until("connected", () => m.state() === "connected");
     assert.deepEqual(m.sockets.map((s) => s.url), [published]);
-    assert.deepEqual(m.sockets[0]!.sent.map((s) => s.method), ["initialize", "session/new"]);
+    assert.deepEqual(m.sockets[0]!.sent.map((s) => s.method), ["initialize", "session/new", "_session/status"]);
     assert.equal(t.dispatches().length, c.bodies.length);
     const associations = t.calls.filter((c) => c.method === "POST" && c.url.endsWith("/issues/728/comments"));
     assert.deepEqual(associations.map((c) => c.body), named ? [{ body: itemPublication().body }] : []);
@@ -419,9 +527,9 @@ for (const c of [
   });
 }
 
-it("never closes or retries a socket that opened while attach is slow, until the ACP timeout", async () => {
+it("never closes a socket that opened while attach is slow until the ACP timeout, then reattaches", async () => {
   const t = tracker([run("in_progress")], [statusComment(RUN)]);
-  const m = mount(t.gh, ["hang"]);
+  const m = mount(t.gh, ["hang"], { startupRetryMs: 50 });
   await until("the live run", () => m.button(/Attach/)?.disabled === false);
   const attachedAt = Date.now();
   m.button(/Attach/).click();
@@ -430,23 +538,22 @@ it("never closes or retries a socket that opened while attach is slow, until the
   assert.equal(m.sockets.length, 1);
   assert.equal(m.sockets[0]!.closed, false);
   assert.equal(m.state(), "waiting");
-  await until("ended", () => m.state() === "ended");
+  await until("timed out", () => m.sockets[0]!.closed);
   assert.ok(Date.now() - attachedAt >= ATTACH_TIMEOUT);
-  assert.equal(m.sockets[0]!.closed, true);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(m.sockets.length, 1, "no retry");
+  assert.match(m.status(), /Not served yet \(ACP response timed out\)/);
+  assert.equal(m.sockets.length, 1);
+  await until("reattached", () => m.state() === "connected");
+  assert.equal(m.sockets.length, 2);
   m.panel.dispose();
 });
 
-it("doesn't retry when the bridge closes an opened socket unanswered", async () => {
+it("reattaches when the bridge turns the client away unanswered, as while another holds its slot", async () => {
   const t = tracker([run("in_progress")], [statusComment(RUN)]);
-  const m = mount(t.gh, ["drop"]);
+  const m = mount(t.gh, ["drop", "drop", "ok"]);
   await until("the live run", () => m.button(/Attach/)?.disabled === false);
   m.button(/Attach/).click();
-  await until("ended", () => m.state() === "ended");
-  assert.match(m.status(), /another client may be attached/);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(m.sockets.length, 1);
+  await until("connected", () => m.state() === "connected");
+  assert.equal(m.sockets.length, 3);
   m.panel.dispose();
 });
 
@@ -495,17 +602,6 @@ it("doesn't dial a published endpoint until its agent job has joined the tailnet
   m.panel.dispose();
 });
 
-it("retries a connection that fails until the bridge answers", async () => {
-  const t = tracker([run("in_progress")], [statusComment(RUN)]);
-  const m = mount(t.gh, ["fail", "fail", "ok"]);
-  await until("the live run", () => m.button(/Attach/)?.disabled === false);
-  m.button(/Attach/).click();
-  await until("a failed attempt", () => m.sockets.length >= 1 && m.state() === "waiting" && /retrying/.test(m.status()));
-  await until("connected", () => m.state() === "connected");
-  assert.equal(m.sockets.length, 3);
-  m.panel.dispose();
-});
-
 it("attaches to the running session, not one queued behind it", async () => {
   const t = tracker([run("queued", RUN + 1), run("in_progress")], [statusComment(RUN)]);
   const m = mount(t.gh);
@@ -516,26 +612,15 @@ it("attaches to the running session, not one queued behind it", async () => {
   m.panel.dispose();
 });
 
-it("ends when the run finishes before it could be reached", async () => {
-  const t = tracker([run("in_progress")], [statusComment(RUN)]);
-  const m = mount(t.gh, Array(1000).fill("fail"));
-  await until("the live run", () => m.button(/Attach/)?.disabled === false);
-  m.button(/Attach/).click();
-  await until("a failed attempt", () => m.sockets.length >= 2);
-  t.world.runs = [run("completed")];
-  await until("ended", () => m.state() === "ended");
-  assert.match(m.status(), /finished before/);
-  m.panel.dispose();
-});
-
-it("ends when the attached socket closes, and offers to start again", async () => {
+it("ends when the bridge closes normally, and offers to start again", async () => {
   const t = tracker([run("in_progress")], [statusComment(RUN)]);
   const m = mount(t.gh);
   await until("the live run", () => m.button(/Attach/)?.disabled === false);
   m.button(/Attach/).click();
   await until("connected", () => m.state() === "connected");
-  m.sockets[0]!.close();
+  m.sockets[0]!.close(1000);
   assert.equal(m.state(), "ended");
+  assert.match(m.status(), /session has ended/);
   assert.equal(m.button(/Start again/).disabled, false);
   // The ending run is still in progress for a while; Start must not attach to it again.
   t.world.onDispatch = () => {};
@@ -545,22 +630,499 @@ it("ends when the attached socket closes, and offers to start again", async () =
   m.panel.dispose();
 });
 
-it("confirms before disconnecting", async () => {
+it("an unacknowledged End leaves the run attachable", async (test) => {
   const t = tracker([run("in_progress")], [statusComment(RUN)]);
-  const m = mount(t.gh);
+  const m = mount(t.gh, [], { openTimeoutMs: 50 });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  m.sockets[0]!.silent = true;
+  Object.assign(globalThis, { confirm: () => true });
+  m.button(/^End session$/).click();
+  assert.equal(m.sockets[0]!.closeCode, 1000);
+  assert.match(m.status(), /Ending the session/);
+  await until("close not acknowledged", () => /did not confirm/.test(m.status()));
+  m.button(/^Attach$/).click();
+  await until("attached to the same run", () => m.sockets.length === 2 && m.state() === "connected");
+  assert.equal(t.dispatches().length, 0);
+});
+
+it("End session closes normally once confirmed; Leave only drops, and Attach resumes after its cursor", async () => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], {}, (s, i) => { s.latest = i ? 3 : 2; if (i) s.status = [true]; });
   await until("the live run", () => m.button(/Attach/)?.disabled === false);
   m.button(/Attach/).click();
   await until("connected", () => m.state() === "connected");
+  assert.deepEqual(m.sockets[0]!.sent[1].params._meta, { botHarness: { since: 0 } }, "the first attach replays the task's turn");
+  m.sockets[0]!.say(3, "Kept across leaving");
+  Object.assign(globalThis, { confirm: () => assert.fail("Leave doesn't ask") });
+  m.button(/Leave/).click();
+  assert.equal(m.sockets[0]!.closed, true);
+  assert.equal(m.sockets[0]!.closeCode, undefined, "a drop, not a normal close");
+  assert.equal(m.state(), "waiting");
+  assert.equal(m.panel.attached(), false);
+  m.button(/^Attach$/).click();
+  await until("back", () => m.state() === "connected");
+  assert.deepEqual(m.sockets[1]!.sent[1].params._meta, { botHarness: { since: 3 } });
+  assert.equal(m.sockets[1]!.sent.filter((x) => x.method === "_session/status").length, 2, "back after Leave, Send waits for an idle agent");
+  assert.match(m.slot.querySelector(".chat-log")!.textContent!, /Kept across leaving/);
+  const input = m.slot.querySelector("textarea")!;
+  input.value = "Keep this draft";
+  assert.equal(win.dispatchEvent(new win.Event("beforeunload", { cancelable: true })), false);
+  input.value = "";
+  assert.equal(win.dispatchEvent(new win.Event("beforeunload", { cancelable: true })), true);
   for (const answer of [false, true]) {
     Object.assign(globalThis, { confirm: () => answer });
-    m.button(/Disconnect/).click();
-    assert.equal(m.sockets[0]!.closed, answer);
+    m.button(/End session/).click();
+    assert.equal(m.sockets[1]!.closeCode, answer ? 1000 : undefined);
   }
   assert.equal(m.state(), "ended");
+  assert.equal(m.sockets.length, 2);
+  assert.ok(!t.calls.some((c) => c.url.endsWith("/cancel")), "ending the session isn't cancelling the run");
   m.panel.dispose();
 });
 
-it("keeps a draft editable after disconnecting, so clearing it frees the drawer", async () => {
+for (const disconnect of ["drop", "button"]) {
+  it(`attaches to a pre-replay tailnet bridge and ends on ${disconnect}`, async (test) => {
+    const m = mount(tracker([run("in_progress")], [statusComment(RUN)]).gh, [], { reattachMs: 20, reattachTries: 1 }, (s) => { s.latest = undefined; });
+    test.after(() => m.panel.dispose());
+    await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+    m.button(/^Attach$/).click();
+    await until("legacy attached", () => m.state() === "connected", 500);
+    const s = m.sockets[0]!;
+    assert.deepEqual(s.sent.map((x) => x.method), ["initialize", "session/new"]);
+    assert.equal(m.button(/^Send$/).disabled, false);
+    assert.equal(win.dispatchEvent(new win.Event("beforeunload", { cancelable: true })), false);
+    if (disconnect === "drop") s.close(1006);
+    else {
+      Object.assign(globalThis, { confirm: () => false });
+      m.button(/^Disconnect$/).click();
+      assert.equal(s.closed, false);
+      Object.assign(globalThis, { confirm: () => true });
+      m.button(/^Disconnect$/).click();
+    }
+    assert.equal(m.state(), "ended");
+    assert.equal(m.sockets.length, 1);
+  });
+}
+
+it("marks a missing prefix and draws the contiguous retained initial replay", async (test) => {
+  const m = mount(tracker([run("in_progress")], [statusComment(RUN)]).gh, [], {}, (s) => {
+    s.latest = 11;
+    s.replay = () => { s.say(10, "retained "); s.say(11, "suffix"); };
+  });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  assert.match(m.slot.querySelector(".chat-log")!.textContent!, /output is unavailable.*retained suffix/);
+});
+
+it("reattaches a dropped connection after its cursor, takes one the bridge offers, and enables Send once the turn is idle", async () => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, ["ok", "fail", "ok", "ok"], { reattachMs: 5, statusMs: 5 }, (s, i) => {
+    if (i === 2) s.offer = 2;
+    if (i === 3) { s.latest = 4; s.status = [true, true]; s.replay = () => [3, 4].forEach((n) => s.say(n, `replayed ${n} `)); }
+  });
+  await until("the live run", () => m.button(/Attach/)?.disabled === false);
+  m.button(/Attach/).click();
+  await until("connected", () => m.state() === "connected");
+  m.sockets[0]!.say(1, "Before the drop");
+  m.sockets[0]!.close(1006);
+  assert.match(m.status(), /Connecting again \(closed by the bridge; 1 of 30\)/);
+  assert.equal(m.panel.attached(), true);
+  const send = m.slot.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  await until("a status poll", () => m.sockets[3]?.sent.some((x) => x.method === "_session/status") ?? false);
+  assert.equal(send.disabled, true, "no Send while a turn may run");
+  await until("reattached", () => m.state() === "connected");
+  assert.deepEqual(m.sockets.map((s) => s.sent.find((x) => x.method === "session/new")?.params._meta.botHarness.since), [0, undefined, 1, 2]);
+  assert.equal(m.sockets[3]!.sent.filter((x) => x.method === "_session/status").length, 3);
+  assert.equal(send.disabled, false);
+  assert.match(m.slot.querySelector(".chat-log")!.textContent!, /Before the drop/);
+  assert.match(m.slot.querySelector(".chat-log")!.textContent!, /output is unavailable.*replayed 3 replayed 4/);
+  m.panel.dispose();
+});
+
+for (const [name, missing, retained] of [
+  ["an oversized frame", ["Older reply", "x".repeat(513 * 1024)], ["Recent ", "reply"]],
+  ["a frame larger than the replay budget", ["Older reply", "x".repeat(129 * 1024)], ["Recent ", "reply"]],
+  ["too much history in small frames", ["Older reply", "x".repeat(40_000)], [...Array(3).fill("y".repeat(40_000)), "Recent reply"]],
+  ["too many notifications", ["Older reply", "Another old reply"], [...Array(248).fill("y"), "Recent reply"]],
+] as const) {
+  it(`keeps the newest replay after ${name} without consuming the live transcript budget or retrying`, async (test) => {
+    const chunks = [...missing, ...retained];
+    const m = mount(tracker([run("in_progress")], [statusComment(RUN)]).gh, [], { statusMs: 20 }, (s) => {
+      s.latest = chunks.length; s.status = [true];
+      s.replay = () => chunks.forEach((text, i) => s.say(i + 1, text));
+    });
+    test.after(() => m.panel.dispose());
+    await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+    m.button(/^Attach$/).click();
+    await until("initial busy status", () => /waiting for the agent/.test(m.status()));
+    assert.equal(m.button(/^Send$/).disabled, true);
+    await until("connected", () => m.state() === "connected");
+    const log = m.slot.querySelector(".chat-log")!;
+    assert.match(log.textContent!, /output is unavailable.*Recent reply/);
+    assert.doesNotMatch(log.textContent!, /Older reply/);
+    assert.ok(log.textContent!.endsWith(retained.join("")));
+    m.sockets[0]!.say(chunks.length + 1, "Live reply");
+    assert.match(log.textContent!, /Live reply/);
+    assert.equal(m.sockets.length, 1);
+    assert.equal(win.dispatchEvent(new win.Event("beforeunload", { cancelable: true })), true);
+  });
+}
+
+it("requires confirmation before replacing an ACP session and resets replay on a new run attempt", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], {}, (s, i) => {
+    if (i === 1) { s.sessionId = "new-session"; s.latest = 1; }
+    if (i === 2) {
+      s.sessionId = "new-session"; s.latest = 1;
+      s.replay = () => s.say(1, "wrong replay", "another-session");
+    }
+    if (i === 3) { s.latest = 1; s.replay = () => s.say(1, "second attempt"); }
+  });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  const log = m.slot.querySelector(".chat-log")!;
+  const input = m.slot.querySelector("textarea")!;
+  input.value = "Keep this draft";
+  m.sockets[0]!.say(1, "first session");
+  m.sockets[0]!.close(1006);
+  await until("different session offered", () => m.button(/^Attach new session$/)?.disabled === false);
+  assert.equal(m.sockets.length, 2, "never attach to a different conversation automatically");
+  assert.equal(log.textContent, "first session");
+  assert.equal(input.value, "Keep this draft");
+  Object.assign(globalThis, { confirm: () => false });
+  m.button(/^Attach new session$/).click();
+  await until("confirmation declined", () => /previous transcript and draft are kept/.test(m.status()));
+  assert.equal(m.sockets.length, 2);
+  assert.equal(log.textContent, "first session");
+  Object.assign(globalThis, { confirm: () => true });
+  m.button(/^Attach new session$/).click();
+  await until("connected to changed session", () => m.state() === "connected");
+  assert.equal(input.value, "Keep this draft");
+  assert.deepEqual(m.sockets.map((s) => s.sent[1].params._meta.botHarness.since), [0, 1, 0]);
+  assert.doesNotMatch(log.textContent!, /first session|wrong replay/);
+  assert.match(log.textContent!, /output is unavailable/);
+  m.sockets[2]!.say(2, "current session");
+  m.button(/^Leave$/).click();
+  t.world.runs = [run("in_progress", RUN, 2)];
+  m.button(/^Attach$/).click();
+  await until("connected to new attempt", () => m.state() === "connected");
+  assert.equal(m.sockets[3]!.url, derivedEndpoint(RUN, 2, live.tailnetDomain));
+  assert.equal(m.sockets[3]!.sent[1].params._meta.botHarness.since, 0);
+  assert.equal(log.textContent, "second attempt");
+});
+
+it("preserves a split proposal across replay and labels an interrupted prompt", async (test) => {
+  const extension = (s: MockSocket, cursor: number) => s.emit({ jsonrpc: "2.0", method: "_agent/progress", params: { _meta: { botHarness: { cursor } } } });
+  const m = mount(tracker([run("in_progress")], [statusComment(RUN)]).gh, [], {}, (s, i) => {
+    if (i) {
+      s.latest = 5;
+      s.replay = () => { s.say(3, '\n{"invalid": true}'); extension(s, 4); s.say(5, "\n```\n"); };
+    }
+    else s.ignore = "session/prompt";
+  });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  const input = m.slot.querySelector("textarea")!;
+  input.value = "Check the proposal";
+  m.slot.querySelector("form")!.dispatchEvent(new win.Event("submit", { cancelable: true }));
+  m.sockets[0]!.say(1, "\n```agent-board-action");
+  extension(m.sockets[0]!, 2);
+  m.sockets[0]!.close(1006);
+  await until("reattached", () => m.state() === "connected");
+  assert.equal(m.sockets[1]!.sent[1].params._meta.botHarness.since, 2);
+  assert.ok(m.slot.querySelector(".chat-proposal"), "proposal spans the transport drop");
+  assert.match(m.slot.querySelector(".chat-form")!.textContent!, /Prompt delivery unknown/);
+  assert.equal(input.value, "Check the proposal");
+  assert.ok(!m.sockets[1]!.sent.some((x) => x.method === "session/prompt"));
+});
+
+it("recovers a half-open socket without a close or error and ignores unrelated cursor offers", async (test) => {
+  const m = mount(tracker([run("in_progress")], [statusComment(RUN)]).gh, [], { heartbeatMs: 15, openTimeoutMs: 50 }, (s, i) => { if (i) s.latest = 1; });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  const s = m.sockets[0]!;
+  s.say(1, "keep my cursor");
+  s.ignore = "session/prompt";
+  m.slot.querySelector("textarea")!.value = "Prompt";
+  m.slot.querySelector("form")!.dispatchEvent(new win.Event("submit", { cancelable: true }));
+  s.emit({ jsonrpc: "2.0", id: s.sent.at(-1).id, error: { code: -32602, data: { since: 99 } } });
+  s.silent = true;
+  s.ignore = "_session/status";
+  await until("reattached", () => m.sockets.length === 2 && m.state() === "connected");
+  assert.equal(m.sockets[1]!.sent[1].params._meta.botHarness.since, 1);
+});
+
+it("ends when the bridge closes normally while reattaching, no longer counting as attached", async () => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], { statusMs: 1_000 }, (s, i) => { if (i) s.status = [true]; });
+  await until("the live run", () => m.button(/Attach/)?.disabled === false);
+  m.button(/Attach/).click();
+  await until("connected", () => m.state() === "connected");
+  assert.equal(m.button(/End session/).hidden, false);
+  m.sockets[0]!.close(1006);
+  await until("a status poll", () => m.sockets[1]?.sent.some((x) => x.method === "_session/status") ?? false);
+  assert.equal(m.button(/^End session$/).hidden, false, "End session is available while the agent is busy");
+  m.sockets[1]!.close(1000);
+  assert.equal(m.state(), "ended");
+  assert.equal(m.panel.attached(), false);
+  m.panel.dispose();
+});
+
+it("End run before reattaching cancels the run and stops reattaching", async () => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], { reattachMs: 1_000 });
+  await until("the live run", () => m.button(/Attach/)?.disabled === false);
+  m.button(/Attach/).click();
+  await until("connected", () => m.state() === "connected");
+  m.sockets[0]!.close(1006);
+  Object.assign(globalThis, { confirm: () => true });
+  m.button(/End run/).click();
+  await until("cancel requested", () => /Cancellation requested/.test(m.status()));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(m.status(), /Cancellation requested/);
+  assert.equal(m.sockets.length, 1);
+  assert.equal(m.panel.attached(), false);
+  m.panel.dispose();
+});
+
+it("restores retry controls if GitHub rejects End run before reattaching", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  t.world.cancelStatus = 403;
+  const m = mount(t.gh, [], { reattachMs: 1_000 });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  m.sockets[0]!.close(1006);
+  Object.assign(globalThis, { confirm: () => true });
+  m.button(/^End run$/).click();
+  await until("cancel denied", () => /Cancel denied/.test(m.status()));
+  assert.equal(m.button(/^Check$/).disabled, false);
+  m.button(/^Attach$/).click();
+  await until("attached on retry", () => m.state() === "connected");
+});
+
+it("can cancel the turn and close normally while Send waits for idle", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], { statusMs: 1_000 }, (s) => { s.status = [true]; });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("waiting on a busy turn", () => /waiting for the agent/.test(m.status()));
+  assert.equal(m.button(/^Send$/).disabled, true);
+  assert.equal(m.button(/^Cancel turn$/).disabled, false);
+  m.button(/^Cancel turn$/).click();
+  assert.equal(m.sockets[0]!.sent.at(-1).method, "session/cancel");
+  Object.assign(globalThis, { confirm: () => true });
+  m.button(/^End session$/).click();
+  assert.equal(m.sockets[0]!.closeCode, 1000);
+  assert.equal(m.state(), "ended");
+  assert.ok(!t.calls.some((c) => c.url.endsWith("/cancel")));
+});
+
+it("ends recovery when the pinned endpoint is gone and never dispatches from Attach", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh);
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  t.world.runs = [run("completed")];
+  m.button(/^Attach$/).click();
+  await until("stale attach cleared", () => m.state() === "ended");
+  assert.equal(m.sockets.length, 0);
+  assert.equal(t.dispatches().length, 0);
+  t.world.runs = [run("in_progress", RUN, 2)];
+  m.button(/^Check$/).click();
+  await until("offered attach for next attempt", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  t.world.runs = [run("completed", RUN, 2)];
+  m.sockets[0]!.close(1006);
+  await until("run gone", () => m.state() === "ended");
+  assert.equal(m.sockets.length, 1);
+  assert.equal(t.dispatches().length, 0);
+});
+
+it("keeps a run still in progress visible and cancellable when its agent job failed to join or left", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh);
+  test.after(() => m.panel.dispose());
+  const stopped = async (what: string) => {
+    await until(what, () => /still in progress/.test(m.status()) && m.panel.attached() === false);
+    assert.equal(m.state(), "starting");
+    assert.equal(m.button(/^End run$/).hidden, false);
+    assert.equal(m.button(/^Start again$/), undefined);
+  };
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  t.world.joined = "failed";
+  m.button(/^Attach$/).click();
+  await stopped("failed join");
+  assert.equal(m.sockets.length, 0);
+  m.button(/^Check$/).click();
+  await until("still offered", () => m.button(/^Attach$/)?.disabled === false);
+  t.world.joined = "yes";
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  t.world.joined = "left";
+  m.sockets[0]!.close(1006);
+  await stopped("job left");
+  assert.equal(m.sockets.length, 1);
+  assert.equal(t.dispatches().length, 0);
+  Object.assign(globalThis, { confirm: () => true });
+  m.button(/^End run$/).click();
+  await until("cancel requested", () => t.calls.some((c) => c.url.endsWith(`/actions/runs/${RUN}/cancel`)));
+});
+
+it("can Leave during a busy attach or between retries even when the run isn't in discovery", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], { statusMs: 1_000, reattachMs: 100 }, (s, i) => { if (!i) s.status = [true]; });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  t.world.unlisted = t.world.runs;
+  t.world.runs = [];
+  m.button(/^Attach$/).click();
+  await until("waiting on a busy turn", () => /waiting for the agent/.test(m.status()));
+  assert.equal(m.panel.attached(), true);
+  assert.equal(m.button(/^Leave$/).hidden, false);
+  m.button(/^Leave$/).click();
+  assert.equal(m.panel.attached(), false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  m.sockets[1]!.close(1006);
+  assert.equal(m.button(/^Leave$/).hidden, false);
+  m.button(/^Leave$/).click();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(m.sockets.length, 2);
+  assert.equal(m.panel.attached(), false);
+  assert.ok(t.calls.some((c) => c.url.includes(`/actions/runs/${RUN}/attempts/1/jobs?`)));
+});
+
+it("warns before Leave while a bridge without replay has yet to answer session/new", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], {}, (s) => { s.latest = undefined; s.ignore = "session/new"; });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("attach response pending", () => m.sockets[0]?.sent.some((x) => x.method === "session/new") === true);
+  assert.equal(m.panel.attached(), true, "a sign-in rejection keeps the socket rather than dropping it");
+  let asked = "";
+  Object.assign(globalThis, { confirm: (text: string) => { asked = text; return false; } });
+  m.button(/^Leave$/).click();
+  assert.match(asked, /ends the session/);
+  assert.equal(m.sockets[0]!.closed, false, "declined: still connected");
+  Object.assign(globalThis, { confirm: () => true });
+  m.button(/^Leave$/).click();
+  assert.equal(m.sockets[0]!.closed, true);
+  assert.match(m.status(), /may have ended the session/);
+  assert.equal(m.panel.attached(), false);
+});
+
+it("a sign-in rejection suspends a pending attach or a reattach until the operator signs in again", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], { reattachMs: 1 }, (s, i) => { if (!i) s.ignore = "session/new"; });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("attach response pending", () => m.sockets[0]?.sent.some((x) => x.method === "session/new") === true);
+  m.panel.suspend();
+  assert.equal(m.slot.hidden, true);
+  const pending = m.sockets[0]!.sent.find((x) => x.method === "session/new");
+  m.sockets[0]!.emit({ jsonrpc: "2.0", id: pending.id, result: { sessionId: "session", _meta: { botHarness: { cursor: 0 } } } });
+  await until("attached while suspended", () => m.state() === "connected");
+  const send = m.slot.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  const input = m.slot.querySelector("textarea")!;
+  const inert = () => send.disabled && input.disabled && m.button(/^Leave$/).disabled && m.button(/^End session$/).disabled;
+  assert.ok(inert(), "nothing is usable without a sign-in");
+  m.sockets[0]!.close(1006);
+  await until("reattached while suspended", () => m.sockets.length === 2 && m.state() === "connected");
+  assert.ok(inert());
+  assert.equal(m.slot.hidden, true);
+  m.panel.useGitHub(t.gh);
+  assert.equal(m.slot.hidden, false);
+  assert.equal(send.disabled, false);
+});
+
+it("a healthy status reply restarts the reattach count during a long turn", async (test) => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, [], { statusMs: 1_000, reattachMs: 1, reattachTries: 1 }, (s, i) => { if (i) s.status = [true, true]; });
+  test.after(() => m.panel.dispose());
+  await until("offered attach", () => m.button(/^Attach$/)?.disabled === false);
+  m.button(/^Attach$/).click();
+  await until("connected", () => m.state() === "connected");
+  m.sockets[0]!.close(1006);
+  await until("reattached into a running turn", () => m.sockets.length === 2 && /waiting for the agent/.test(m.status()));
+  m.sockets[1]!.close(1006);
+  await until("reattached again", () => m.sockets.length === 3 && /waiting for the agent/.test(m.status()));
+  assert.doesNotMatch(m.status(), /Couldn't attach/);
+});
+
+it("a draft restored after sign-in starts nothing until it is cleared", async (test) => {
+  const t = tracker();
+  const panel = chatPanel(t.gh, { config: live, socketFactory: () => { throw new Error("no socket"); }, timing: FAST })!;
+  const slot = document.createElement("div"); document.body.append(slot);
+  test.after(() => { panel.dispose(); slot.remove(); });
+  panel.mount(slot, "about another item");
+  assert.equal(slot.hidden, false);
+  const start = [...slot.querySelectorAll("button")].find((b) => b.textContent === "Start session")!;
+  assert.equal(start.disabled, true);
+  start.click();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(t.dispatches().length, 0);
+  const input = slot.querySelector("textarea")!;
+  input.value = "";
+  input.dispatchEvent(new win.Event("input"));
+  assert.equal(start.disabled, false);
+});
+
+for (const mode of ["hang", "fail"] as const) {
+  it(`can discover another session after leaving a dispatched run (${mode})`, async (test) => {
+    const t = tracker([], [], [{ status: 200, body: { workflow_run_id: RUN } }]);
+    t.world.onDispatch = () => { t.world.runs = [run("in_progress")]; };
+    const m = mount(t.gh, [mode], { startupRetryMs: 1_000 });
+    test.after(() => m.panel.dispose());
+    await until("Start available", () => !m.button(/^Start session$/).disabled);
+    m.button(/^Start session$/).click();
+    await until("connecting to dispatched run", () => m.sockets.length === 1 && !m.button(/^Leave$/).hidden);
+    Object.assign(globalThis, { confirm: () => true });
+    m.button(/^Leave$/).click();
+    assert.equal(m.button(/^Attach$/).disabled, false);
+    const second = { ...ITEM, ref: "public/project#158", title: "Another item" };
+    t.world.runs = [run("completed"), run("in_progress", RUN + 1)];
+    t.world.comments.push(itemPublication(RUN + 1, second.ref));
+    m.panel.open(second);
+    await until("new item and run", () => m.slot.querySelector("h2")?.textContent === second.title && m.button(/^Attach$/)?.disabled === false);
+    m.button(/^Attach$/).click();
+    await until("connected", () => m.state() === "connected");
+    assert.equal(m.sockets[1]!.url, derivedEndpoint(RUN + 1, 1, live.tailnetDomain));
+    assert.equal(t.dispatches().length, 1);
+  });
+}
+
+it("gives up reattaching after its tries in a row, leaving the run to attach again", async () => {
+  const t = tracker([run("in_progress")], [statusComment(RUN)]);
+  const m = mount(t.gh, ["ok", "fail", "fail", "fail"], { reattachMs: 1, reattachTries: 3 });
+  await until("the live run", () => m.button(/Attach/)?.disabled === false);
+  m.button(/Attach/).click();
+  await until("connected", () => m.state() === "connected");
+  m.sockets[0]!.close(1006);
+  await until("given up", () => /Couldn't attach/.test(m.status()));
+  assert.equal(m.sockets.length, 4);
+  assert.equal(m.panel.attached(), false);
+  assert.equal(m.button(/^Attach$/).disabled, false);
+  m.panel.dispose();
+});
+
+it("keeps a draft editable after leaving, so clearing it frees the drawer", async () => {
   const t = tracker([run("in_progress")], [statusComment(RUN), itemPublication()]);
   const m = mount(t.gh);
   await until("the live run", () => m.button(/Attach/)?.disabled === false);
@@ -568,9 +1130,8 @@ it("keeps a draft editable after disconnecting, so clearing it frees the drawer"
   await until("connected", () => m.state() === "connected");
   const input = m.slot.querySelector("textarea")!;
   input.value = "unsent";
-  Object.assign(globalThis, { confirm: () => true });
-  m.button(/Disconnect/).click();
-  assert.equal(m.state(), "ended");
+  m.button(/Leave/).click();
+  assert.equal(m.state(), "waiting");
   const second = { ref: "public/project#158", title: "Second item" };
   m.panel.open(second);
   assert.match(m.status(), /clear your unsent draft/);
@@ -711,7 +1272,7 @@ it("shows fenced operator-action proposals from the agent as preview cards that 
   assert.equal(slot.querySelector(".chat-proposal button"), null, "no Approve");
   // Nothing went to GitHub or back to the agent.
   assert.deepEqual(t.calls.filter((c) => c.method !== "GET"), []);
-  assert.deepEqual(server.sent.map((m) => m.method), ["initialize", "session/new"]);
+  assert.deepEqual(server.sent.map((m) => m.method), ["initialize", "session/new", "_session/status"]);
   panel.dispose();
 });
 
@@ -900,7 +1461,7 @@ for (const originalRemains of [true, false]) {
   });
 }
 
-it("starts a plain chat from Needs you, about no item, then disconnects", async () => {
+it("starts a plain chat from Needs you, about no item, then ends it", async () => {
   const t = tracker([], [], [{ status: 200, body: { workflow_run_id: RUN } }]);
   t.world.onDispatch = () => { t.world.runs = [run("in_progress")]; t.world.comments.push(endpointComment(RUN)); };
   const m = mount(t.gh);
@@ -918,10 +1479,10 @@ it("starts a plain chat from Needs you, about no item, then disconnects", async 
   assert.equal(m.button(/Answer/).hidden, true);
   // Another item can't take over the attached session.
   m.panel.open(ITEM);
-  assert.match(m.status(), /Finish or disconnect/);
+  assert.match(m.status(), /Leave or end/);
   assert.equal(m.pane().querySelector("h2")?.textContent, "Chat");
   Object.assign(globalThis, { confirm: () => true });
-  m.button(/Disconnect/).click();
+  m.button(/End session/).click();
   await until("ended", () => m.state() === "ended");
   assert.equal(m.panel.attached(), false);
   assert.equal(m.sockets[0]!.closed, true);

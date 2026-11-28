@@ -1,10 +1,13 @@
 // The item chat drawer: start (or find) a session run of a
 // configured workflow, wait for its bridge, and talk to it over ACP.
 //
-// A session run serves one ACP client over a WebSocket in the tailnet; when
-// that client leaves, the run ends. So the pane only connects after the
-// operator asks it to here (Start or Attach), never on page load, and it
-// never dispatches a run while one is already live: it attaches to it.
+// A session run serves one ACP client at a time over a WebSocket in the
+// tailnet (agentic-job specs/session.md). Only a normal close (1000), End
+// session here, ends it; any other drop, Leave or closing the tab included,
+// leaves it waiting for the client, which comes back with the cursor of the
+// last notification it saw and gets the rest replayed. The pane only connects
+// after the operator asks it to here (Start or Attach), never on page load,
+// and it never dispatches a run while one is already live: it attaches to it.
 //
 // Operator-action proposals the agent writes show as preview cards only
 // (docs/operator-actions.md); nothing the agent sends reaches a write.
@@ -20,13 +23,20 @@ import { chatProposalCard } from "./actionsview.ts";
 import { sessionDispatchPanel } from "./sessiondispatch.ts";
 
 export interface ChatPanel {
-  mount(slot: HTMLElement): void;
+  mount(slot: HTMLElement, draft?: string): void;
   /** Open the drawer about `item`, or, without one, for a plain chat. */
   open(item?: ChatItem): void;
   dispose(): void;
-  /** Whether a session is attached: disposing would end its run. */
+  /** Whether a session is attached or reattaching: disposing would drop it. */
   attached(): boolean;
-  /** Use a new sign-in's client for GitHub reads and dispatches. */
+  /** Text entered locally, without any GitHub context, to retain on sign-in. */
+  draft?(): string;
+  /**
+   * Hide the drawer and disable every control, keeping its connection: the
+   * token was rejected, so nobody is signed in to use it.
+   */
+  suspend(): void;
+  /** Use a new sign-in's client for GitHub reads and dispatches, and lift a suspension: only for the operator. */
   useGitHub(gh: GitHub): void;
 }
 
@@ -42,8 +52,9 @@ export interface ChatOptions {
 /**
  * none: no live run. starting: a run was dispatched or is queued/running,
  * with no endpoint yet. waiting: the endpoint is known; connecting (with
- * retries, while the bridge and its certificate come up). connected:
- * attached. ended: the attached session closed, or the run finished.
+ * retries, while the bridge and its certificate come up), or reattaching
+ * after a drop. connected: attached. ended: the session closed normally, or
+ * the run finished.
  */
 export type ChatState = "none" | "starting" | "waiting" | "connected" | "ended";
 
@@ -58,6 +69,9 @@ const MAX_COMMENT = 65536;
 const TRANSCRIPT_CHARS = 1024 * 1024;
 /** Top-level transcript entries drawn. */
 const TRANSCRIPT_NODES = 1000;
+const FRAME_CHARS = 512 * 1024;
+const REPLAY_CHARS = 128 * 1024;
+const REPLAY_UPDATES = 250;
 
 export interface LiveRun {
   source: ChatSource;
@@ -75,13 +89,13 @@ export interface LiveRun {
   actor?: string;
 }
 
+const runKey = (r: LiveRun) => `${r.source.repo}/${r.id}/${r.attempt}`;
+
 /**
  * queued: the run hasn't started (any live status but in_progress). preparing: no job lists the tailnet step
  * yet. joining: the agent job is joining the tailnet. working: it has
- * joined, and `since` is when its current step started: the task's first
- * turn, after which the run serves the session (agentic-job serves it only
- * then, and says so only in the job summary, which has no API). left: the
- * agent job has finished or failed to join.
+ * joined, and `since` is when its current step started. left: the agent job
+ * has finished or failed to join.
  */
 export interface RunStage {
   phase: "queued" | "preparing" | "joining" | "working" | "left";
@@ -96,24 +110,23 @@ export interface ChatTiming {
   startLimitMs: number;
   /** Give up on a dispatch whose run hasn't shown up after this long. */
   appearLimitMs: number;
-  /**
-   * First wait between connection attempts once the endpoint is known; it
-   * doubles to retryMaxMs. The endpoint resolves when the agent job joins
-   * the tailnet, but is served only after the task's first turn, which can
-   * take many minutes: dialing every few seconds meanwhile only filled the
-   * browser's console with refused connections.
-   */
-  retryMs: number;
-  retryMaxMs: number;
-  /** Give up connecting after this long: longer than a first turn. */
-  waitLimitMs: number;
   /** One connection attempt's limit, until the socket opens. */
   openTimeoutMs: number;
-  /**
-   * Each of initialize and session/new, once the socket is open. Closing
-   * an open socket ends the run, so this is generous.
-   */
+  /** Each of initialize, session/new and _session/status, once the socket is open. */
   attachTimeoutMs: number;
+  /** Bridges without replay may not listen until the first turn finishes. */
+  startupRetryMs: number;
+  startupRetryMaxMs: number;
+  startupLimitMs: number;
+  /**
+   * As `agentic-job session connect`: the wait between connection attempts
+   * and how many in a row, which outlasts serve's wait for its certificate,
+   * then the wait between status asks once back after a drop.
+   */
+  reattachMs: number;
+  reattachTries: number;
+  statusMs: number;
+  heartbeatMs: number;
 }
 
 export const CHAT_TIMING: ChatTiming = {
@@ -121,11 +134,10 @@ export const CHAT_TIMING: ChatTiming = {
   pollMaxMs: 30_000,
   startLimitMs: 20 * 60_000,
   appearLimitMs: 2 * 60_000,
-  retryMs: 5_000,
-  retryMaxMs: 60_000,
-  waitLimitMs: 30 * 60_000,
   openTimeoutMs: 15_000,
   attachTimeoutMs: 120_000,
+  startupRetryMs: 5_000, startupRetryMaxMs: 60_000, startupLimitMs: 30 * 60_000,
+  reattachMs: 2_000, reattachTries: 30, statusMs: 1_000, heartbeatMs: 20_000,
 };
 
 /**
@@ -136,14 +148,36 @@ export function derivedEndpoint(id: number, attempt: number, domain: string): st
   return chatEndpoint(`wss://agentic-job-${id}-${attempt}.${domain}/`, domain);
 }
 
-/** The endpoint the publisher's newest comment gives for a run, if any. */
-function publishedEndpoint(comments: readonly { body: string; user: { login: string } | null }[], source: ChatSource, runUrl: string, domain: string): string | undefined {
+type IssueComment = { body: string; user: { login: string } | null; created_at?: string; updated_at?: string };
+
+/**
+ * The newest endpoint publication for this attempt, not a previous attempt's
+ * status comment. Older publishers link to the run, not the attempt, and may
+ * edit their comment in place: on a rerun such a comment counts once created
+ * or edited since the attempt started. A derived name counts only when both
+ * its run and attempt are this one's, whatever order the comment lists
+ * endpoints in; another attempt's, which an edit may leave in place, is
+ * ignored. A custom host counts only when the comment names no other run's
+ * endpoint and no other candidate. A newest publication that is ambiguous
+ * names nothing rather than letting an older one count.
+ */
+function publishedEndpoint(comments: readonly IssueComment[], source: ChatSource, id: number, runUrl: string, domain: string, attempt: number, started: number): string | undefined {
+  const attemptPrefix = `${runUrl}/attempts/`;
+  const since = (at?: string) => Date.parse(at ?? "") >= started;
+  const derivedName = /^agentic-job-(\d+)-(\d+)\./;
+  const named = (endpoint: string) => derivedName.exec(new URL(endpoint).hostname);
   for (const comment of comments.slice(-100).reverse()) {
     if (comment.user?.login !== source.publisher || typeof comment.body !== "string" || comment.body.length > MAX_COMMENT) continue;
     const urls: string[] = comment.body.match(/(?:https|wss):\/\/[^\s<>\x60)\]]+/g) ?? [];
-    if (!urls.includes(runUrl)) continue;
-    const endpoint = urls.map((u) => chatEndpoint(u, domain)).find(Boolean);
-    if (endpoint) return endpoint;
+    const attempts = urls.filter((u) => u.startsWith(attemptPrefix));
+    if (attempts.length ? !attempts.includes(`${attemptPrefix}${attempt}`) : !urls.includes(runUrl)) continue;
+    const endpoints = [...new Set(urls.map((u) => chatEndpoint(u, domain)).filter((e): e is string => !!e))];
+    const owned = endpoints.filter((e) => named(e)?.[1] === String(id) && named(e)?.[2] === String(attempt));
+    const custom = endpoints.filter((e) => !named(e));
+    if (!owned.length && !custom.length) continue;
+    if (!attempts.length && attempt > 1 && !since(comment.created_at) && !since(comment.updated_at)) continue;
+    const otherRun = endpoints.some((e) => { const m = named(e); return m !== null && m[1] !== String(id); });
+    return owned.length === 1 ? owned[0] : !owned.length && custom.length === 1 && !otherRun ? custom[0] : undefined;
   }
   return undefined;
 }
@@ -165,8 +199,8 @@ type RawStep = { name: string; status: string; conclusion: string | null; starte
  * if it failed or after, and preparing when no job lists the step, as
  * before its job starts or if the step is renamed.
  */
-async function runStage(gh: GitHub, base: string, id: number): Promise<RunStage> {
-  const res = await gh.get<{ jobs?: { status: string; steps?: RawStep[] }[] }>(`${base}/actions/runs/${id}/jobs?per_page=100`);
+async function runStage(gh: GitHub, base: string, id: number, attempt?: number): Promise<RunStage> {
+  const res = await gh.get<{ jobs?: { status: string; steps?: RawStep[] }[] }>(`${base}/actions/runs/${id}${attempt === undefined ? "" : `/attempts/${attempt}`}/jobs?per_page=100`);
   const jobs = (res.data.jobs ?? []).filter((j) => j.steps?.some((s) => s.name === TAILNET_STEP));
   if (!jobs.length) return { phase: "preparing" };
   const stages = jobs.filter((j) => j.status !== "completed").map((j): RunStage => {
@@ -191,8 +225,7 @@ export function stageText(run: Pick<LiveRun, "stage" | "status">): string {
     case "preparing": return "The run is preparing its agent job.";
     case "joining": return "The agent job is joining the tailnet.";
     case "left": return "The agent job isn't on the tailnet.";
-    // The steps can't tell the first turn from serving afterwards: hedged.
-    case "working": return `The agent is probably still on its first turn${s.since ? ` (agent step since ${clock(s.since)})` : ""}: the run serves the session only once that turn ends, so this isn't an error. If it has served, check your tailnet login.`;
+    case "working": return `The agent job is on the tailnet${s.since ? ` (agent step since ${clock(s.since)})` : ""}.`;
   }
 }
 
@@ -202,25 +235,28 @@ export function stageText(run: Pick<LiveRun, "stage" | "status">): string {
  * the one the publisher's comment gives, else the one the job's name
  * implies. When the run's jobs don't say, only a published endpoint counts.
  */
-export async function findLiveRuns(gh: GitHub, config: ChatConfig, sources: readonly ChatSource[] = config.sources): Promise<LiveRun[]> {
+export async function findLiveRuns(gh: GitHub, config: ChatConfig, pinned?: Pick<LiveRun, "source" | "id">): Promise<LiveRun[]> {
+  type ListedRun = { id: number; run_attempt?: number; status: string; display_title: string; created_at?: string; run_started_at?: string; actor?: { login: string } };
   const live: LiveRun[] = [];
-  for (const source of sources) {
+  for (const source of pinned ? [pinned.source] : config.sources) {
     const base = `/repos/${source.repo}`;
-    const runs = await gh.get<{ workflow_runs: { id: number; run_attempt?: number; status: string; display_title: string; created_at?: string; actor?: { login: string } }[] }>(
-      `${base}/actions/workflows/${source.workflow}/runs?per_page=${RUNS_PER_PAGE}&exclude_pull_requests=true`);
-    const found = runs.data.workflow_runs.slice(0, RUNS_PER_PAGE).filter((r) => Number.isSafeInteger(r.id) && LIVE_STATUSES.has(r.status));
+    const runs = pinned ? [(await gh.get<ListedRun>(`${base}/actions/runs/${pinned.id}`)).data]
+      : (await gh.get<{ workflow_runs: ListedRun[] }>(`${base}/actions/workflows/${source.workflow}/runs?per_page=${RUNS_PER_PAGE}&exclude_pull_requests=true`)).data.workflow_runs;
+    const found = runs.slice(0, RUNS_PER_PAGE).filter((r) => Number.isSafeInteger(r.id) && LIVE_STATUSES.has(r.status) && (!pinned || r.id === pinned.id));
     if (!found.length) continue;
     const issue = await gh.get<{ comments: number }>(`${base}/issues/${source.issue}`);
     const page = Math.max(1, Math.ceil(issue.data.comments / 100));
-    const comments = await gh.get<{ body: string; user: { login: string } | null }[]>(`${base}/issues/${source.issue}/comments?per_page=100&page=${page}`);
+    const comments = await gh.get<IssueComment[]>(`${base}/issues/${source.issue}/comments?per_page=100&page=${page}`);
     for (const run of found) {
       const url = `https://github.com/${source.repo}/actions/runs/${run.id}`;
       const attempt = Number.isSafeInteger(run.run_attempt) && run.run_attempt! > 0 ? run.run_attempt! : 1;
-      const listed = await runStage(gh, base, run.id);
+      const listed = await runStage(gh, base, run.id, pinned || attempt > 1 ? attempt : undefined);
       // A run held as waiting or pending may still have its agent job up.
       const stage: RunStage = listed.phase === "preparing" && run.status !== "in_progress" ? { phase: "queued" } : listed;
-      const named = publishedEndpoint(comments.data, source, url, config.tailnetDomain);
-      const items = [...new Set(comments.data.slice(-100).filter((c) => (c.user?.login === source.publisher || c.user?.login === OPERATOR) && typeof c.body === "string" && c.body.length <= MAX_COMMENT && c.body.match(/https:\/\/[^\s<>\x60)\]]+/g)?.some((u) => u === url))
+      const started = Date.parse(run.run_started_at ?? "");
+      const attemptStart = started > Date.parse(run.created_at ?? "") ? started : NaN;
+      const named = publishedEndpoint(comments.data, source, run.id, url, config.tailnetDomain, attempt, attemptStart);
+      const items = [...new Set(comments.data.slice(-100).filter((c) => (c.user?.login === source.publisher || c.user?.login === OPERATOR) && typeof c.body === "string" && c.body.length <= MAX_COMMENT && c.body.match(/https:\/\/[^\s<>\x60)\]]+/g)?.some((u) => u === url || u === `${url}/attempts/${attempt}`))
         .flatMap((c) => [
           ...(c.body.match(/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+#[1-9]\d{0,9}(?!\d)/g) ?? []).map(publicItemRef),
           ...(c.body.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/[1-9]\d{0,9}(?!\d)/g) ?? []).map((u) => chatItem(u, "")?.ref),
@@ -265,45 +301,166 @@ export async function dispatchSession(gh: GitHub, source: ChatSource, item: Chat
   }
 }
 
-type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
+type Pending = { method: string; resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
+type Replay = {
+  cursor: number;
+  sessionId: string;
+  gap: () => void;
+  draw: (updates: readonly Notification[], missingPrefix: boolean) => void;
+};
+type Notification = { cursor: number; size: number; update?: { sessionId: unknown; value: any } };
 
-/** One JSON-RPC message per WebSocket text frame; no GitHub credentials. */
+const isCursor = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+class AcpTimeoutError extends Error {}
+class AcpSessionChanged extends Error {}
+
+/**
+ * One JSON-RPC message per WebSocket text frame; no GitHub credentials.
+ * `cursor` is the last notification seen, which attach asks the bridge to
+ * replay after, or the one the bridge offers when it no longer keeps that.
+ */
 export class AcpClient {
   #next = 0;
   #pending = new Map<number, Pending>();
+  #closed = false;
+  #newRequest: number | undefined;
+  #replay: Notification[] = [];
+  #replaySize = 0;
+  #replayGap = false;
+  readonly #onClose: (code?: number) => void;
+  readonly #resume: Replay | undefined;
   sessionId = "";
+  cursor: number | undefined;
   readonly socket: WebSocket;
 
-  constructor(socket: WebSocket, update: (value: any) => void, closed: () => void) {
-    this.socket = socket;
+  get canResume(): boolean { return !!this.sessionId && this.cursor !== undefined; }
+
+  /** Without a cursor, attach asks for no replay. */
+  constructor(socket: WebSocket, update: (value: any) => void, closed: (code?: number) => void, replay?: Replay) {
+    this.socket = socket; this.cursor = replay?.cursor;
+    this.#onClose = closed; this.#resume = replay;
     socket.onmessage = (event) => {
-      // Bound unsolicited agent data before parsing/rendering it.
-      if (typeof event.data !== "string" || event.data.length > 512 * 1024) { socket.close(); return; }
+      if (this.#closed) return;
+      // Don't parse oversized frames. The attach response advances past any
+      // skipped history; closing here would request the same frame forever.
+      if (typeof event.data !== "string" || event.data.length > FRAME_CHARS) { this.#skipFrame(); return; }
+      let m;
+      try { m = JSON.parse(event.data); } catch { this.#skipFrame(); return; }
       try {
-        const m = JSON.parse(event.data);
-        if (m.jsonrpc !== "2.0") return;
-        if (m.method === "session/update" && m.params?.sessionId === this.sessionId) update(m.params.update);
+        if (m?.jsonrpc !== "2.0") return;
+        if (typeof m.method === "string" && m.id === undefined) {
+          const p = m.params;
+          const next = p?._meta?.botHarness?.cursor;
+          const chunk = m.method === "session/update" && p ? { sessionId: p.sessionId, value: p.update } : undefined;
+          if (this.sessionId) {
+            if (replay && this.canResume && isCursor(next)) {
+              if (next <= (this.cursor ?? 0)) return;
+              if (next !== (this.cursor ?? 0) + 1 || chunk && chunk.sessionId !== this.sessionId) replay.gap();
+              this.cursor = next;
+            }
+            if (chunk && chunk.sessionId === this.sessionId) update(chunk.value);
+          } else if (replay && this.#newRequest !== undefined && isCursor(next)) {
+            // The bridge numbers all notifications, including extensions
+            // that the drawer doesn't render. Keep the newest bounded suffix.
+            const size = event.data.length;
+            if (size > REPLAY_CHARS) this.#skipFrame();
+            else {
+              while (this.#replaySize + size > REPLAY_CHARS || this.#replay.length >= REPLAY_UPDATES) this.#replaySize -= this.#replay.shift()!.size;
+              this.#replay.push({ cursor: next, size, ...(chunk ? { update: chunk } : {}) });
+              this.#replaySize += size;
+            }
+          }
+        }
         else if (m.id !== undefined && m.method) socket.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "Unsupported client method" } }));
         else {
           const p = this.#pending.get(m.id);
           if (!p) return;
           clearTimeout(p.timer); this.#pending.delete(m.id);
-          if (m.error) p.reject(new Error(String(m.error.message ?? "ACP request failed")));
-          else p.resolve(m.result);
+          try {
+            if (m.error) {
+              const since = m.error.data?.since;
+              if (p.method === "session/new" && m.id === this.#newRequest && replay && m.error.code === -32602 && isCursor(since)) {
+                if (since !== this.cursor) replay.gap();
+                this.cursor = since;
+              }
+              throw new Error(String(m.error.message ?? "ACP request failed"));
+            }
+            if (m.id === this.#newRequest) this.#finishAttach(m.result);
+            p.resolve(m.result);
+          } catch (e) { p.reject(e instanceof Error ? e : new Error(String(e))); }
+          finally { if (m.id === this.#newRequest) { this.#newRequest = undefined; this.#clearReplay(); } }
         }
-      } catch { socket.close(); }
+      } catch { this.disconnect(); }
     };
-    socket.onclose = () => {
-      for (const p of this.#pending.values()) { clearTimeout(p.timer); p.reject(new Error("Session disconnected")); }
-      this.#pending.clear(); closed();
-    };
+    socket.onclose = (event) => this.#finishClose(event?.code);
+  }
+
+  #clearReplay() {
+    this.#replay = []; this.#replaySize = 0; this.#replayGap = false;
+  }
+
+  #skipFrame() {
+    // A live frame we can't read may be a prompt's reply, which no replay
+    // brings back: drop so the prompt fails and the reattach polls status.
+    const prompting = [...this.#pending.values()].some((p) => p.method === "session/prompt");
+    if (!this.#resume || (this.sessionId && !this.canResume) || prompting) this.disconnect();
+    else if (this.#newRequest !== undefined) { this.#clearReplay(); this.#replayGap = true; }
+    else if (this.sessionId) this.#resume.gap();
+  }
+
+  #finishAttach(session: any) {
+    const id = session?.sessionId;
+    if (typeof id !== "string" || !id) throw new Error("Missing ACP session id");
+    const replay = this.#resume;
+    if (replay) {
+      if (replay.sessionId && replay.sessionId !== id) throw new AcpSessionChanged("The ACP session changed");
+      const latest = session._meta?.botHarness?.cursor;
+      // Old bridges ignore `since` and return only the session ID. Do not
+      // downgrade a resumed session or accept an invalid advertised cursor.
+      if (latest === undefined && !replay.sessionId && !replay.cursor && !this.#replayGap && !this.#replay.length) this.cursor = undefined;
+      else {
+        if (!isCursor(latest) || latest < replay.cursor) throw new Error("Invalid ACP replay cursor");
+        // Draw only the verified suffix ending at the advertised cursor. It
+        // can start late after a bridge history limit or a local frame skip.
+        let start = this.#replay.length;
+        let next = latest;
+        while (start > 0 && next > replay.cursor) {
+          const p = this.#replay[start - 1]!;
+          if (p.cursor !== next || (p.update && p.update.sessionId !== id)) break;
+          start--; next--;
+        }
+        replay.draw(this.#replay.slice(start), this.#replayGap || next !== replay.cursor);
+        this.cursor = latest;
+      }
+    }
+    this.sessionId = id;
+  }
+
+  #finishClose(code?: number) {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const p of this.#pending.values()) { clearTimeout(p.timer); p.reject(new Error("Session disconnected")); }
+    this.#pending.clear(); this.#newRequest = undefined; this.#clearReplay();
+    this.#onClose(code);
+  }
+
+  disconnect() {
+    if (this.#closed) return;
+    // A half-open socket need not deliver a close event promptly.
+    this.#finishClose();
+    this.socket.close();
   }
 
   request(method: string, params: unknown, timeout = 60_000): Promise<any> {
     return new Promise((resolve, reject) => {
+      if (this.#closed) { reject(new Error("Session disconnected")); return; }
       const id = ++this.#next;
-      const timer = setTimeout(() => { this.#pending.delete(id); reject(new Error("ACP response timed out")); this.socket.close(); }, timeout);
-      this.#pending.set(id, { resolve, reject, timer });
+      const timer = setTimeout(() => {
+        this.#pending.delete(id); reject(new AcpTimeoutError("ACP response timed out"));
+        // The caller handles timeouts (and can report which request failed).
+      }, timeout);
+      this.#pending.set(id, { method, resolve, reject, timer });
+      if (method === "session/new" && !this.sessionId) this.#newRequest = id;
       try { this.socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params })); }
       catch (e) { clearTimeout(timer); this.#pending.delete(id); reject(e); }
     });
@@ -312,9 +469,13 @@ export class AcpClient {
   async attach(timeout = 60_000): Promise<void> {
     const init = await this.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, timeout);
     if (init?.protocolVersion !== 1) throw new Error("Unsupported ACP protocol version");
-    const session = await this.request("session/new", { cwd: "/", mcpServers: [] }, timeout);
-    if (typeof session?.sessionId !== "string" || !session.sessionId) throw new Error("Missing ACP session id");
-    this.sessionId = session.sessionId;
+    await this.request("session/new", { cwd: "/", mcpServers: [], ...(this.cursor === undefined ? {} : { _meta: { botHarness: { since: this.cursor } } }) }, timeout);
+  }
+
+  async running(timeout: number): Promise<boolean> {
+    const running = (await this.request("_session/status", { sessionId: this.sessionId }, timeout))?.running;
+    if (typeof running !== "boolean") throw new Error("Unreadable session status");
+    return running;
   }
 
   cancel(): void {
@@ -342,9 +503,13 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
   const t = { ...CHAT_TIMING, ...options.timing };
   let cleanup = () => {};
   let isAttached = () => false;
+  let readDraft = () => "";
+  let suspended = false;
+  let setSuspended = (_on: boolean) => {};
   let disposed = false;
   let open = (_item?: ChatItem) => {};
-  return { open(item) { open(item); }, dispose() { disposed = true; cleanup(); }, attached: () => !disposed && isAttached(), useGitHub(next) { gh = next; }, mount(slot) {
+  return { open(item) { open(item); }, dispose() { disposed = true; cleanup(); }, attached: () => !disposed && isAttached(), draft: () => disposed ? "" : readDraft(),
+    suspend() { if (!suspended) { suspended = true; setSuspended(true); } }, useGitHub(next) { gh = next; if (suspended) { suspended = false; setSuspended(false); } }, mount(slot, draft) {
     if (disposed) return;
     const doc = slot.ownerDocument;
     const pane = h("section", { class: "chat-panel", "aria-label": "Session chat" });
@@ -361,21 +526,26 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
     const start = h("button", { type: "button", class: "small primary" }, "Start session");
     const check = h("button", { type: "button", class: "small" }, "Check");
     const full = h("button", { type: "button", class: "small", "aria-pressed": "false" }, "Full screen");
-    const disconnect = h("button", { type: "button", class: "small" }, "Disconnect");
+    const disconnect = h("button", { type: "button", class: "small" }, sessions ? "Disconnect" : "Leave");
     const existing = h("button", { type: "button", class: "small" }, "Attach existing session");
-    const end = h("button", { type: "button", class: "small" }, "End run");
+    const end = h("button", { type: "button", class: "small" });
     const close = h("button", { type: "button", class: "small" }, "Close drawer");
     const status = h("p", { class: "status chat-status", role: "status" });
     const runLink = h("a", { class: "chat-run", target: "_blank", rel: "noopener" });
     const log = h("div", { class: "chat-log", role: "log", "aria-live": "polite" });
     const input = h("textarea", { "aria-label": "Prompt", maxlength: "65536", rows: "3" });
+    input.value = draft ?? "";
+    readDraft = () => input.value;
+    /** A draft restored after sign-in belongs to no conversation here: copy-only until cleared. */
+    let restored = !!draft?.trim();
+    const delivery = h("p", { class: "note", role: "status", hidden: "" });
     const send = h("button", { type: "submit", class: "primary" }, "Send");
     const cancel = h("button", { type: "button" }, "Cancel turn");
     // Answering is the only write here, and never a prompt: it posts on the item, not to the agent.
     const answer = h("button", { type: "button" }, "Answer on GitHub");
     const answerStatus = h("p", { class: "status", role: "status" });
     const context = h("div", { class: "chat-context" });
-    const form = h("form", { class: "chat-form" }, input, h("div", { class: "chat-bar" }, send, cancel, answer), answerStatus);
+    const form = h("form", { class: "chat-form" }, input, delivery, h("div", { class: "chat-bar" }, send, cancel, answer), answerStatus);
     const body = h("div", { class: "chat-body" }, log, form);
 
     let state: ChatState = "none";
@@ -385,7 +555,13 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
     /** Set while the run we wait for is one we dispatched: when, and its id once known. */
     let dispatched: { at: number; source: ChatSource; id?: number; published?: boolean } | undefined;
     /** Runs whose session this tab ended or saw end: never attach to them again. */
-    const finished = new Set<number>();
+    const finished = new Set<string>();
+    /** Replay state belongs to a single run attempt and ACP session. */
+    let shown = "", sessionId = "", cursor = 0;
+    let sessionChanged = false;
+    /** Reattaches tried in a row since a connection dropped, and why this tab closes its own, if it does. */
+    let tries = 0, closing: "end" | "leave" | undefined;
+    let closeDeadline: ReturnType<typeof setTimeout> | undefined;
     /** The pinned configured listener admits only one client, even after close. */
     const consumed = new Set<string>();
     let selectedProvider = "";
@@ -393,8 +569,9 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline = 0;
     let delay = t.pollMs;
-    let retryDelay = t.retryMs;
+    let startupDelay = t.startupRetryMs;
     let busy = false;
+    let awaitingTurn = false;
     /** A prompt was refused because a turn is running: Cancel turn stays offered. */
     let refused = false;
     let working = false;
@@ -404,6 +581,8 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
     const tools = new Map<string, HTMLElement>();
     let current: HTMLElement | undefined;
     let currentKind = "";
+    let replaying = false;
+    let currentHasReplay = false;
     /** The message being drawn, for its proposals: the chunks drawn, each whole, even the one that crossed the display budget. */
     let currentText = "";
     /** Proposals already carded in this transcript. */
@@ -427,11 +606,15 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       badge.dataset.state = state;
       badge.textContent = state === "none" || armed || state === "connected" || state === "ended" ? STATE_TEXT[state] : `${STATE_TEXT[state]} · not attached`;
       const attachable = !armed && !client && run !== undefined && (state === "starting" || state === "waiting");
-      start.textContent = attachable ? "Attach" : state === "ended" ? "Start again" : "Start session";
-      start.disabled = working || armed || !!client || other;
+      start.textContent = attachable ? (sessionChanged && run && runKey(run) === shown ? "Attach new session" : "Attach")
+        : state === "ended" ? "Start again" : "Start session";
+      start.disabled = working || armed || !!client || other || restored;
       existing.hidden = !other || armed || !!client;
-      end.hidden = !run || !!client || state === "ended";
-      existing.disabled = end.disabled = working;
+      // Attached, End closes normally, which ends the session; otherwise it cancels the run.
+      end.textContent = client?.sessionId ? "End session" : "End run";
+      end.hidden = !run || state === "ended";
+      existing.disabled = working || restored;
+      end.disabled = working || closing === "end";
       check.disabled = working || armed || !!client;
       sourceSelect.disabled = armed || !!client;
       if (sessions) {
@@ -441,21 +624,25 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         check.hidden = sourceSelect.hidden = existing.hidden = end.hidden = true;
         provider.disabled = armed || !!client;
       }
-      disconnect.hidden = state !== "connected";
-      send.disabled = state !== "connected" || busy;
-      cancel.disabled = state !== "connected" || !(busy || refused);
+      const legacy = !!client?.sessionId && !client.canResume;
+      disconnect.textContent = sessions || legacy ? "Disconnect" : "Leave";
+      disconnect.hidden = sessions ? state !== "connected" : working || !armed || state !== "waiting" && state !== "connected";
+      disconnect.disabled = closing === "end";
+      send.disabled = state !== "connected" || busy || closing === "end";
+      cancel.disabled = !client?.sessionId || !(busy || refused || awaitingTurn) || closing === "end";
       // A draft kept past its session stays editable, so it can be cleared.
       input.disabled = state !== "connected" && !input.value && !answering;
       answer.hidden = !item?.answer;
       answer.disabled = !answering || answerBusy || answered;
       if (run) { runLink.href = run.url; runLink.textContent = `Run ${run.id}${run.title ? `: ${run.title}` : ""}`; runLink.hidden = false; }
       else runLink.hidden = true;
-      body.hidden = state === "none" && !log.childElementCount && !pane.classList.contains("chat-full");
+      body.hidden = state === "none" && !input.value && !log.childElementCount && !pane.classList.contains("chat-full");
+      if (suspended) for (const c of [provider, sourceSelect, start, check, full, disconnect, existing, end, input, send, cancel, answer]) c.disabled = true;
     };
     const go = (next: ChatState, text?: string) => { state = next; if (text !== undefined) say(text); controls(); };
 
     /**
-     * s as far as the transcript's display budget goes, then a button that
+     * Draw as far as the transcript's display budget goes, then a button that
      * shows the rest on request: one oversized update can't flood the page,
      * and its full text stays reachable.
      */
@@ -482,6 +669,7 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
             current = h("p", { class: u.sessionUpdate === "user_message_chunk" ? "chat-user" : "chat-agent" }); currentKind = u.sessionUpdate; log.append(current);
           }
           currentText += chunk;
+          currentHasReplay ||= replaying;
           const [head, ...more] = bounded(chunk);
           const leaf = current.firstChild;
           if (leaf) leaf.nodeValue = (leaf.nodeValue ?? "") + head.data;
@@ -494,7 +682,7 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         if (!node) { node = h("details"); tools.set(id, node); }
         node.replaceChildren(h("summary", {}, ...bounded(`${text(u.title) || "Tool"} · ${text(u.status)}`)), h("pre", {}, ...bounded(text(JSON.stringify(u.content ?? u.rawOutput ?? "")))));
       } else if (u.sessionUpdate === "plan" && Array.isArray(u.entries)) {
-        node = h("ul", {}, ...u.entries.slice(0, 100).map((e: any) => h("li", {}, ...bounded(`${text(e.status)}: ${text(e.content)}`))));
+        node = h("ul", {}, ...u.entries.slice(0, 100).map((e: any) => h("li", {}, ...bounded(`${text(e?.status)}: ${text(e?.content)}`))));
       }
       if (u.sessionUpdate !== "agent_message_chunk" && u.sessionUpdate !== "user_message_chunk") endMessage();
       if (node && !node.parentNode) log.append(node);
@@ -507,10 +695,14 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
      */
     function endMessage() {
       const text = current && currentKind === "agent_message_chunk" ? currentText : "";
+      const fromReplay = replaying || currentHasReplay;
       current = undefined; currentText = "";
+      currentHasReplay = false;
       for (const block of actionBlocks(text)) {
+        const cost = Math.min(block.length, PROPOSAL_LIMIT);
+        if (fromReplay && (chars + cost > TRANSCRIPT_CHARS / 2 || log.childElementCount >= TRANSCRIPT_NODES / 2)) { gap(); return; }
         if (chars >= TRANSCRIPT_CHARS || log.childElementCount >= TRANSCRIPT_NODES) { say("Transcript display limit reached"); return; }
-        chars += Math.min(block.length, PROPOSAL_LIMIT);
+        chars += cost;
         // Agents reformat a proposal they repeat; its JSON value is what counts.
         let key = block.trim();
         try { key = JSON.stringify(JSON.parse(block)); } catch { /* Not JSON: compared as text. */ }
@@ -519,16 +711,50 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       }
     }
 
-    const clearLog = () => { log.replaceChildren(); chars = 0; tools.clear(); current = undefined; currentText = ""; proposed.clear(); };
+    const clearLog = () => { log.replaceChildren(); chars = 0; tools.clear(); current = undefined; currentText = ""; currentHasReplay = false; proposed.clear(); };
+
+    const resetReplay = () => { clearLog(); sessionId = ""; cursor = 0; sessionChanged = false; };
+
+    const gap = () => {
+      current = undefined; currentText = ""; currentHasReplay = false; tools.clear();
+      if (log.lastElementChild?.classList.contains("chat-gap")) return;
+      if (log.childElementCount <= TRANSCRIPT_NODES) log.append(h("p", { class: "note chat-gap" }, "Some session output is unavailable here. See the run transcript."));
+    };
+
+    const drawReplay = (updates: readonly Notification[], missingPrefix: boolean) => {
+      // Raw frame size covers rendered text and proposal text again. Leave
+      // at least half the budget for live replies, even across reattaches.
+      // Reserve a node for the gap marker if the whole batch won't fit.
+      let charRoom = TRANSCRIPT_CHARS / 2 - chars - currentText.length;
+      let nodeRoom = TRANSCRIPT_NODES / 2 - log.childElementCount - 1;
+      let start = updates.length;
+      while (start > 0) {
+        const p = updates[start - 1]!;
+        charRoom -= 2 * p.size;
+        nodeRoom -= p.update ? 2 : 0;
+        if (charRoom < 0 || nodeRoom < 0) break;
+        start--;
+      }
+      if (missingPrefix || start > 0) gap();
+      replaying = true;
+      try {
+        for (const { update } of updates.slice(start)) {
+          if (!update) continue;
+          if (log.childElementCount >= TRANSCRIPT_NODES / 2) { gap(); return; }
+          render(update.value);
+        }
+      } finally { replaying = false; }
+    };
+
+    const sameRun = (a: LiveRun, b: LiveRun) => a.id === b.id && a.source.repo === b.source.repo;
 
     /**
      * The live run to show or attach to: the one already followed or
      * dispatched here, else the oldest one in progress (a newer one is
      * queued behind it), else the newest.
      */
-    const detect = async (): Promise<LiveRun | undefined> => {
-      const runs = (await findLiveRuns(gh, config)).filter((r) => !finished.has(r.id));
-      const want = run?.id ?? dispatched?.id;
+    const detect = async (pinned?: LiveRun): Promise<LiveRun | undefined> => {
+      const runs = (await findLiveRuns(gh, config, pinned)).filter((r) => !finished.has(runKey(r)));
       if (dispatched) {
         const d = dispatched;
         // Older APIs return only 204, naming no run. A new run by the operator
@@ -549,7 +775,7 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         }
         return found;
       }
-      return (armed || client ? runs.find((r) => r.id === want) : undefined) ?? runs.find(matches) ?? runs.findLast((r) => r.status === "in_progress") ?? runs[0];
+      return pinned ? runs.find((r) => sameRun(r, pinned)) : runs.find(matches) ?? runs.findLast((r) => r.status === "in_progress") ?? runs[0];
     };
 
     /** Show what is live without attaching: on mount and on Check. */
@@ -561,16 +787,27 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         if (gen !== generation || disposed) return;
         run = found;
         if (!found) go(state === "ended" ? "ended" : "none", state === "ended" ? status.textContent ?? "" : "No session is running. Start one to talk to it.");
-        else go(found.endpoint ? "waiting" : "starting", !matches(found) ?"A session is live about another or unknown item. Attach existing session or end its run before starting another." : `A session run is ${found.status.replace("_", " ")}. ${found.stage.phase === "queued" ? "" : `${stageText(found)} `}Attach to talk to it; while attached, leaving or disconnecting ends it.`);
+        else go(found.endpoint ? "waiting" : "starting", !matches(found) ?"A session is live about another or unknown item. Attach existing session or end its run before starting another." : `A session run is ${found.status.replace("_", " ")}. ${found.stage.phase === "queued" ? "" : `${stageText(found)} `}Attach to talk to it.`);
       } catch (e) { if (gen === generation) say(message(e)); }
       finally { if (gen === generation) { working = false; controls(); } }
     };
 
     const endRun = (text: string) => {
-      if (run) finished.add(run.id);
-      armed = false; dispatched = undefined; clearTimeout(timer);
+      if (run) finished.add(runKey(run));
+      armed = false; tries = 0; dispatched = undefined; clearTimeout(timer);
       if (sessions) log.append(h("p", { class: "note" }, "Session ended"));
       go("ended", text);
+    };
+
+    /**
+     * The agent job left the tailnet, but its run is still live (another job
+     * may still be running): stop dialing, and keep the run shown, cancellable
+     * and never finished, so Start can't dispatch a second run beside it.
+     */
+    const jobLeft = (found: LiveRun) => {
+      run = found;
+      armed = false; tries = 0; dispatched = undefined; clearTimeout(timer);
+      go("starting", `${stageText(found)} Its run is still ${found.status.replace("_", " ")}; End run cancels it, or Check again later.`);
     };
 
     /** starting: poll for the run and its endpoint, backing off, for at most startLimitMs. */
@@ -579,13 +816,14 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       let found: LiveRun | undefined;
       let read = true;
       // A failed read says nothing about the run: poll again.
-      try { found = await detect(); }
+      try { found = await detect(run); }
       catch (e) { read = false; if (gen !== generation || disposed) return; say(`${message(e)} (retrying)`); }
       if (gen !== generation || disposed) return;
-      if (read && run && found?.id !== run.id) {
+      if (read && run && (!found || !sameRun(found, run))) {
         endRun("The run finished before its session could be reached.");
         return;
       }
+      if (read && run && found?.stage.phase === "left") { jobLeft(found); return; }
       if (found && dispatched && dispatched.id === undefined) {
         armed = false; dispatched = undefined; run = found;
         go(found.endpoint ? "waiting" : "starting", "GitHub didn't say which run this dispatch started, and another tab may have started one. If the linked run is yours, Attach existing session; otherwise Check again.");
@@ -612,35 +850,52 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       schedule(() => void poll(gen), delay);
     };
 
-    /** waiting: connect, retrying after retryMs, doubling to retryMaxMs, for at most waitLimitMs. */
     const wait = (gen: number) => {
-      deadline = Date.now() + t.waitLimitMs; retryDelay = t.retryMs;
-      go("waiting", "Connecting to the session…");
-      connect(gen);
+      deadline = Date.now() + t.startupLimitMs; startupDelay = t.startupRetryMs;
+      go("waiting", "Connecting to the session…"); connect(gen);
     };
 
-    const retry = (gen: number, why: string) => {
-      if (gen !== generation || disposed) return;
-      if (sessions) { endRun(CONFIGURED_ENDED); return; }
-      if (Date.now() > deadline) {
-        armed = false;
-        go("waiting", `Couldn't attach: ${why}. Check your tailnet login, then Attach to try again.`);
-        return;
-      }
-      const ms = retryDelay;
-      retryDelay = Math.min(t.retryMaxMs, retryDelay * 2);
-      say(`Not served yet (${why}); retrying in ${Math.ceil(ms / 1000)} s. ${run ? stageText(run) : ""}`.trim());
-      schedule(async () => {
-        if (gen !== generation || disposed) return;
-        try {
-          const found = await detect();
+    /**
+     * Keep the longer startup backoff until we have attached. After a drop
+     * resume with the cursor; the retry window outlasts the bridge's wait
+     * before releasing a silent client's slot.
+     */
+    const reattach = (gen: number, why: string) => {
+      if (sessions) endRun(CONFIGURED_ENDED);
+      else {
+        const pinned = run;
+        const recovering = !!sessionId;
+        const giveUp = () => recovering ? tries > t.reattachTries : Date.now() >= deadline;
+        const refresh = async () => {
+          if (gen !== generation || disposed || !pinned) return;
+          let found: LiveRun | undefined;
+          try { found = await detect(pinned); }
+          catch {
+            // A failed read does not tell us the endpoint went away.
+            found = pinned;
+          }
           if (gen !== generation || disposed) return;
-          if (!found || found.id !== run?.id) { endRun("The run finished before its session could be reached."); return; }
+          if (!found || found.attempt !== pinned.attempt) {
+            endMessage(); endRun("The session run ended."); return;
+          }
+          if (found.stage.phase === "left") { endMessage(); jobLeft(found); return; }
           run = found;
-          if (!found.endpoint) { startPolling(gen, "Waiting for the session endpoint…"); return; }
-        } catch { /* GitHub being unreachable doesn't stop the attempt. */ }
-        if (gen === generation && !disposed) connect(gen);
-      }, ms);
+          if (giveUp()) {
+            tries = 0; armed = false;
+            go(run.endpoint ? "waiting" : "starting", `Couldn't attach (${why}): check your tailnet login; another client may be attached. Attach to retry.`);
+          } else if (run.endpoint) connect(gen);
+          else reattach(gen, "waiting for the session endpoint");
+        };
+        if (recovering) {
+          ++tries;
+          go("waiting", `Connecting again (${why}; ${Math.min(tries, t.reattachTries)} of ${t.reattachTries})…`);
+          schedule(() => void refresh(), giveUp() ? 0 : t.reattachMs);
+        } else {
+          go("waiting", `Not served yet (${why}); retrying…`);
+          schedule(() => void refresh(), Math.max(0, Math.min(startupDelay, deadline - Date.now())));
+          startupDelay = Math.min(t.startupRetryMaxMs, 2 * startupDelay);
+        }
+      }
     };
 
     const connect = (gen: number) => {
@@ -652,67 +907,130 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         // No replay exists: retain ended conversations, clearly separated.
         endMessage(); tools.clear();
         log.append(h("p", { class: "note" }, `Provider: ${sessions.find((s) => s.id === provider.value)?.label ?? provider.value}`));
-      } else clearLog();
-      refused = false;
-      let opened = false;
-      let attached = false;
+      } else if (run && shown !== runKey(run)) { resetReplay(); shown = runKey(run); }
+      refused = false; closing = undefined;
       let why = "connection failed";
       let socket: WebSocket;
       if (sessions) consumed.add(provider.value);
       try { socket = socketFactory(endpoint); }
-      catch (e) { retry(gen, message(e)); return; }
-      const opening = setTimeout(() => { why = "timed out"; socket.close(); }, t.openTimeoutMs);
-      const self = new AcpClient(socket, render, () => {
-        clearTimeout(opening);
-        if (client === self) { client = undefined; endMessage(); }
-        busy = false;
-        if (disposed) return;
-        if (sessions) endRun(CONFIGURED_ENDED);
-        else if (attached) endRun("Disconnected. The session run ends when its client leaves; Start again for a new one.");
-        // Once the socket was open, the bridge saw this client: a run whose client
-        // leaves ends, and a bridge already serving another client closes unanswered.
-        // Either way connecting again can't help.
-        else if (opened) endRun(`The session closed while attaching (${why}): another client may be attached, or the run has ended.`);
-        else { controls(); retry(gen, why); }
-      });
+      catch (e) { reattach(gen, message(e)); return; }
+      let health: ReturnType<typeof setTimeout> | undefined;
+      const opening = setTimeout(() => { why = "timed out"; self.disconnect(); }, t.openTimeoutMs);
+      const self = new AcpClient(socket, render, (code) => {
+        clearTimeout(opening); clearTimeout(health); clearTimeout(closeDeadline);
+        if (client !== self) return;
+        client = undefined;
+        if (!sessions) { cursor = self.cursor ?? 0; sessionId = self.sessionId || sessionId; }
+        if (busy && !sessions) {
+          delivery.hidden = false;
+          delivery.textContent = "Prompt delivery unknown. The agent may have received the last submitted prompt; it was not resent.";
+        }
+        busy = awaitingTurn = false;
+        // Abandoned (End run while this connected): what it says now is said.
+        if (disposed || gen !== generation) return;
+        const intent = closing;
+        closing = undefined;
+        if (sessions) { endMessage(); endRun(CONFIGURED_ENDED); }
+        else if (code === 1000) { endMessage(); endRun("The session has ended."); }
+        else if (self.sessionId && !self.canResume) { endMessage(); endRun("Disconnected. The session ends when its client disconnects."); }
+        else if (intent === "leave") {
+          armed = false; tries = 0;
+          go("waiting", self.canResume ? "Left; the session goes on. Attach to return to it."
+            : "Stopped connecting. A bridge without replay may have ended the session; Check the run before attaching again.");
+        }
+        else if (intent === "end") {
+          armed = false; tries = 0;
+          go("waiting", "The bridge did not confirm the end. Attach to retry or Check the run.");
+        }
+        else if (sessionChanged) {
+          armed = false; tries = 0;
+          go("waiting", "The bridge has a different session. Your transcript and draft are kept until you choose to attach to it.");
+        }
+        // Not served yet, a drop, a second client turned away, or a cursor refused for one the bridge offers.
+        else reattach(gen, why);
+      }, sessions ? undefined : { cursor, sessionId, gap, draw: drawReplay });
       client = self;
+      const fail = (reason: string) => { why = reason; self.disconnect(); };
+      // Browser WebSockets don't expose the bridge's ping/pong frames.
+      const heartbeat = async () => {
+        if (client !== self || gen !== generation || disposed || closing === "end") return;
+        try { await self.running(t.openTimeoutMs); }
+        catch (e) { fail(message(e)); return; }
+        if (client === self) health = setTimeout(() => void heartbeat(), t.heartbeatMs);
+      };
       socket.onopen = async () => {
-        opened = true;
         clearTimeout(opening);
-        if (disposed || gen !== generation) { socket.close(); return; }
+        if (disposed || gen !== generation || client !== self) { self.disconnect(); return; }
         why = "closed by the bridge";
         try {
           await self.attach(t.attachTimeoutMs);
+          if (client !== self) return;
+          dispatched = undefined;
+          controls();
+          if (self.canResume) {
+            while (client === self && !closing) {
+              const running = await self.running(t.attachTimeoutMs);
+              if (client !== self || closing) return;
+              // A status reply proves this connection: a later drop starts a fresh count.
+              tries = 0;
+              if (!running) break;
+              awaitingTurn = true;
+              say("Attached; waiting for the agent's turn to finish…");
+              controls();
+              await new Promise((r) => setTimeout(r, t.statusMs));
+            }
+            if (client !== self || closing) return;
+            awaitingTurn = false;
+            endMessage();
+            health = setTimeout(() => void heartbeat(), t.heartbeatMs);
+          }
           // Closed meanwhile (its handler has run): a late answer attaches nothing.
           if (client !== self) return;
-          if (disposed || gen !== generation) { socket.close(); return; }
-          attached = true; dispatched = undefined;
-          go("connected", sessions ? "Attached to the server's existing conversation. Leaving or disconnecting ends the session." : "Attached. Leaving this page or disconnecting ends the session run.");
+          if (disposed || gen !== generation) { self.disconnect(); return; }
+          tries = 0;
+          go("connected", sessions ? "Attached to the server's existing conversation. Leaving or disconnecting ends the session."
+            : self.canResume ? "Attached." : "Attached to a bridge without replay. Disconnecting ends the session.");
           input.focus();
-        } catch (e) { why = message(e); socket.close(); }
+        } catch (e) {
+          if (client !== self) return;
+          if (e instanceof AcpSessionChanged) sessionChanged = true;
+          fail(message(e));
+        }
       };
-      socket.onerror = () => { why = "connection refused or not allowed"; if (sessions) socket.close(); };
+      socket.onerror = () => fail("connection refused or not allowed");
       controls();
     };
 
-    start.onclick = async () => {
-      if (armed || client || disposed) return;
+    const begin = async (attach?: LiveRun, allowOther = false) => {
+      if (working || armed || client || disposed || suspended || restored) return;
       const gen = ++generation;
       if (sessions) {
         if (!provider.value || consumed.has(provider.value)) return;
         armed = true; go("waiting", "Connecting to the session…"); connect(gen); return;
       }
       armed = true; working = true;
-      clearLog();
       go(state, "Looking for a live session run…");
       try {
-        const found = await detect();
+        const found = await detect(attach);
         if (gen !== generation || disposed) return;
+        if (attach && !found) {
+          endRun("The session run ended. Check for another live run.");
+          return;
+        }
+        if (found?.stage.phase === "left") { jobLeft(found); return; }
         run = found;
-        if (found && !matches(found) && found.id !== dispatched?.id) {
+        if (found && !allowOther && !matches(found) && found.id !== dispatched?.id) {
           armed = false;
           go(found.endpoint ? "waiting" : "starting", "A session is already live. Attach existing session or end its run first.");
           return;
+        }
+        if (found && sessionChanged && runKey(found) === shown) {
+          if (!confirm("Attach to the different session and clear the previous transcript? Your draft will be kept.")) {
+            armed = false;
+            go("waiting", "The previous transcript and draft are kept.");
+            return;
+          }
+          resetReplay();
         }
         if (found?.endpoint) wait(gen);
         else if (found) startPolling(gen, `${stageText(found)} Not connecting yet: waiting for its session endpoint…`);
@@ -732,6 +1050,7 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         if (gen === generation) { working = false; controls(); }
       }
     };
+    start.onclick = () => void begin(state === "starting" || state === "waiting" ? run : undefined);
     provider.onchange = () => {
       if (input.value && provider.value !== selectedProvider) {
         provider.value = selectedProvider;
@@ -756,13 +1075,20 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       title.textContent = run.title || `Run ${run.id}`;
       // Explicitly attaching an unknown-context run must not dispatch another.
       if (ref) run.items = [...run.items, ref];
-      armed = true;
-      const gen = ++generation;
-      if (run.endpoint) wait(gen); else startPolling(gen, "Waiting for the existing session…");
+      void begin(run, true);
     };
     end.onclick = async () => {
-      if (!run || working || client || !confirm("End this live session run?")) return;
-      ++generation; clearTimeout(timer); armed = false;
+      if (!run || working || closing === "end" || !confirm("End this live session run?")) return;
+      if (client?.sessionId) {
+        const ending = client;
+        closing = "end";
+        say("Ending the session…"); controls();
+        closeDeadline = setTimeout(() => ending.disconnect(), t.openTimeoutMs);
+        ending.socket.close(1000);
+        return;
+      }
+      ++generation; clearTimeout(timer); armed = false; tries = 0;
+      client?.disconnect();
       working = true; controls();
       try {
         await gh.send("POST", `/repos/${run.source.repo}/actions/runs/${run.id}/cancel`);
@@ -773,7 +1099,22 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       finally { working = false; controls(); }
     };
     close.onclick = () => { setFull(false); slot.hidden = true; };
-    disconnect.onclick = () => { if (client && confirm("Disconnect and end this session run?")) client.socket.close(); };
+    // Only a replay-capable bridge keeps the session alive after a drop. One
+    // without replay may already hold its only client slot for this socket
+    // before session/new answers, so leaving warns until replay is confirmed.
+    disconnect.onclick = () => {
+      if (closing === "end") return;
+      if (client) {
+        if ((sessions || client.sessionId) && !client.canResume ? !confirm("Disconnect and end this session?")
+          : !client.canResume && !confirm("Leave before the bridge confirms replay? A bridge without replay ends the session when its client leaves.")) return;
+        dispatched = undefined;
+        closing = "leave"; client.disconnect();
+      }
+      else if (!sessions && armed && state === "waiting") {
+        ++generation; clearTimeout(timer); armed = false; tries = 0; dispatched = undefined;
+        go("waiting", "Stopped connecting. Attach to retry.");
+      }
+    };
     answer.onclick = async () => {
       const a = answering;
       const text = input.value;
@@ -795,23 +1136,31 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       answerBusy = false; controls();
     };
     cancel.onclick = () => { try { client?.cancel(); refused = false; say("Cancel sent"); } catch (e) { say(message(e)); } controls(); };
+    input.addEventListener("input", () => {
+      delivery.hidden = true;
+      if (restored && !input.value.trim()) { restored = false; controls(); }
+    });
     form.onsubmit = async (event) => {
       event.preventDefault();
       const c = client;
-      if (disposed || state !== "connected" || !c?.sessionId || busy || !input.value.trim()) return;
+      if (disposed || suspended || state !== "connected" || !c?.sessionId || busy || closing === "end" || !input.value.trim()) return;
       endMessage();
       busy = true; controls();
       const prompt = input.value;
+      delivery.hidden = true;
       say("Turn running…");
       try {
         await c.request("session/prompt", { sessionId: c.sessionId, prompt: [{ type: "text", text: prompt }] }, 6 * 3600_000);
+        if (client !== c) return;
         if (input.value === prompt) input.value = "";
         refused = false;
         say("Turn finished");
       } catch (e) {
-        if (client === c) { refused = true; say(`Prompt refused: ${message(e)}. A turn may still be running; Cancel turn stops it.`); }
+        if (client !== c) return;
+        if (e instanceof AcpTimeoutError) { c.disconnect(); return; }
+        refused = true; say(`Prompt refused: ${message(e)}. A turn may still be running; Cancel turn stops it.`);
       }
-      if (client === c) endMessage();
+      endMessage();
       busy = false; controls();
     };
 
@@ -834,26 +1183,33 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       controls();
     };
     full.onclick = () => setFull(!pane.classList.contains("chat-full"));
-    // Closing or reloading the tab disconnects, which ends the run: ask first.
-    const win = doc.defaultView;
-    const onUnload = (ev: BeforeUnloadEvent) => { if (client) { ev.preventDefault(); ev.returnValue = ""; } };
-    win?.addEventListener("beforeunload", onUnload);
-
-    isAttached = () => state === "connected" && client !== undefined;
+    // Replay cannot recover an unsent draft, even when the session survives.
+    const onUnload = (ev: BeforeUnloadEvent) => {
+      if (input.value.trim() || (client && !client.canResume)) { ev.preventDefault(); ev.returnValue = ""; }
+    };
+    doc.defaultView?.addEventListener("beforeunload", onUnload);
+    // A socket not yet known to resume may already hold a legacy bridge's only slot.
+    isAttached = () => !!client?.sessionId || !sessions && !!client && !client.canResume || tries > 0;
+    let hiddenBefore = slot.hidden;
+    setSuspended = (on) => {
+      if (on) { setFull(false); hiddenBefore = slot.hidden; slot.hidden = true; }
+      else slot.hidden = hiddenBefore;
+      controls();
+    };
     cleanup = () => {
       generation++;
       clearTimeout(timer);
       doc.removeEventListener("keydown", onKey, true);
-      win?.removeEventListener("beforeunload", onUnload);
       doc.removeEventListener(ITEM_CHAT_EVENT, onItem);
-      client?.socket.close(); client = undefined;
+      doc.defaultView?.removeEventListener("beforeunload", onUnload);
+      client?.disconnect();
       slot.replaceChildren(); slot.hidden = true;
     };
 
     pane.append(
       h("div", { class: "chat-head" }, title, badge, close),
       h("div", { class: "chat-bar" }, provider, sourceSelect, start, check, full, disconnect, existing, end),
-      h("p", { class: "note" }, sessions ? "Uses the configured service bridge, never your GitHub token. No automatic reconnect or transcript replay." : "Uses your tailnet login, never your GitHub token. One client per session: leaving or disconnecting ends the run."),
+      h("p", { class: "note" }, sessions ? "Uses the configured service bridge, never your GitHub token. No automatic reconnect or transcript replay." : "Uses your tailnet login, never your GitHub token. Leave keeps a replay-capable session alive; Disconnect or End session ends the session."),
       status, runLink, context, body,
     );
     /** The item, what its card asks (as read now, for an answer) and its public links. */
@@ -877,13 +1233,13 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       showContext(); controls();
     };
     open = (next) => {
-      if (disposed || (next && !publicItemRef(next.ref))) return;
+      if (disposed || suspended || (next && !publicItemRef(next.ref))) return;
       slot.hidden = false;
       const ref = next && publicItemRef(next.ref);
       const fresh = !seen || item?.ref !== ref;
       const about = next ? "another item" : "nothing in particular";
       if (fresh && (armed || client || dispatched)) {
-        say(`Finish or disconnect the current session before chatting about ${about}. Your draft is kept.`);
+        say(`Leave or end the current session before chatting about ${about}. Your draft is kept.`);
       } else if (fresh && input.value.trim()) {
         controls();
         say(`Copy or clear your unsent draft before chatting about ${about}.`);
@@ -904,6 +1260,10 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
     const onItem = (event: Event) => open((event as CustomEvent<ChatItem | undefined>).detail ?? undefined);
     if (!sessions) doc.addEventListener(ITEM_CHAT_EVENT, onItem);
     doc.addEventListener("keydown", onKey, true);
-    slot.replaceChildren(pane); slot.hidden = true; controls();
+    slot.replaceChildren(pane); slot.hidden = !draft?.trim(); controls();
+    if (!slot.hidden) {
+      title.textContent = "Chat";
+      say("Draft kept after signing in. Copy or clear it before opening another conversation.");
+    }
   } };
 }
