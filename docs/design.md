@@ -26,19 +26,24 @@ Replay-capable bridges follow agentic-job's session wire contract
 It keeps a cursor for the run attempt and ACP session, asking for history
 after it (0 on first attach). Replay arrives before the attach response;
 the drawer buffers only a bounded batch and verifies it against the
-response before drawing. If history cannot fit or is no longer available,
-the transcript marks the gap instead of repeatedly requesting the same
-data. Replay leaves room for live replies. If the ACP session ID changes,
-the drawer stops retrying and asks before replacing the transcript.
+response before drawing. Only `session/new` can offer a replacement cursor.
+Unavailable history and unreadable or oversized notifications leave a gap
+in the transcript, not a reason to reconnect. Replay leaves room for live
+replies. If the ACP session ID changes, the drawer stops retrying and asks
+before replacing the transcript.
 
-After a drop the drawer refreshes the pinned run and retries, 2 s apart
-and up to 30 times. It checks `_session/status` before enabling Send and
-periodically thereafter to detect silent drops. A prompt interrupted by a
-drop is not resent. End session closes with code 1000; Leave and closing the
-tab only drop the connection, with an unload prompt only for an unsent
-draft. Until `session/new` confirms replay, Leave asks first, since a bridge
-without replay ends the session once its client goes. While an attached turn is running, Cancel turn and End session remain
-available, but Send waits for idle. Before an initial attach, the drawer
+After a drop the drawer refreshes the pinned run before each retry, 2 s apart
+and up to 30 times. It stops if the run or its agent job ended. It checks
+`_session/status` before enabling Send and periodically thereafter to detect
+silent drops. While attaching to a turn already running, it stops on run completion
+or after 30 busy polls without new notifications, leaving Attach available
+if the run is still live. A prompt interrupted by a drop is noted in the
+transcript and kept in the input, not resent. End session closes with code
+1000; Leave and closing the tab only drop the connection, with an unload
+prompt only for an unsent draft. Until `session/new` confirms replay, Leave
+asks first, since a bridge without replay ends the session once its client
+goes. While a turn is running, Cancel turn and End session remain available,
+but Send waits for idle. Before an initial attach, the drawer
 backs off for up to 30 minutes because older bridges may not serve until
 their first turn ends.
 

@@ -361,6 +361,7 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   problems = await serve(page);
   // The session bridge: ACP over the socket, answering a prompt with the proposals.
   let running = true;
+  let cursor = 1;
   await page.routeWebSocket(SESSION_ENDPOINT, (ws) => ws.onMessage((text) => {
     const m = JSON.parse(String(text));
     const reply = (result: unknown) => ws.send(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }));
@@ -368,11 +369,12 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
       params: { sessionId: "session", _meta: { botHarness: { cursor } }, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } }));
     if (m.method === "initialize") reply({ protocolVersion: 1 });
     else if (m.method === "session/new") {
-      update(1, "x".repeat(512 * 1024)); // Frame overhead puts the replay above the browser limit.
-      reply({ sessionId: "session", _meta: { botHarness: { cursor: 1 } } });
+      if (!m.params._meta.botHarness.since) update(1, "x".repeat(512 * 1024)); // Frame overhead puts the replay above the browser limit.
+      reply({ sessionId: "session", _meta: { botHarness: { cursor } } });
     } else if (m.method === "_session/status" && m.params.sessionId === "session") reply({ running });
     else if (m.method === "session/prompt") {
-      update(2, PROPOSALS);
+      if (m.params.prompt[0].text === "Interrupted prompt") { ws.close({ code: 1013 }); return; }
+      update(++cursor, PROPOSALS);
       reply({ stopReason: "end_turn" });
     }
   }));
@@ -406,6 +408,14 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   expect(problems).toEqual([]);
 
   const draft = chat.getByRole("textbox", { name: "Prompt" });
+  await draft.fill("Interrupted prompt");
+  await chat.getByRole("button", { name: "Send", exact: true }).click();
+  const interruption = chat.locator(".chat-log").getByText("Prompt delivery unknown. Not resent.");
+  await expect(interruption).toBeVisible();
+  await expect(chat.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  await expect(draft).toHaveValue("Interrupted prompt");
+  await interruption.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: `${SCREENSHOT_DIR}/chat-interrupted-${test.info().project.name}.png` });
   await draft.fill("Unsent draft");
   await chat.getByRole("button", { name: "Leave", exact: true }).click();
   await page.route(/\/actions\/workflows\/session\.yml\/runs\?/, (route) => route.fulfill({ status: 401, json: { message: "Bad credentials" } }), { times: 1 });
