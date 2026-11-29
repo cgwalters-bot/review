@@ -1,5 +1,4 @@
 {
-  "dispatch": null,
   "tailnetDomain": "tailf2eb8.ts.net",
   "sources": [{ "repo": "cgwalters-forge/tracker", "workflow": "session.yml", "issue": 728, "publisher": "cgwalters-bot" }]
 }
