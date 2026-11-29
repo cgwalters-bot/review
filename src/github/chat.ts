@@ -20,7 +20,6 @@ import { MaybeSentError } from "./backend.ts";
 import { OPERATOR } from "./config.ts";
 import { ACTION_CONFIG, PROPOSAL_LIMIT, actionBlocks } from "./actions.ts";
 import { chatProposalCard } from "./actionsview.ts";
-import { sessionDispatchPanel } from "./sessiondispatch.ts";
 
 export interface ChatPanel {
   mount(slot: HTMLElement, draft?: string): void;
@@ -498,7 +497,6 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
   const sessions = options.sessions;
   const config: ChatConfig | undefined = sessions ? { tailnetDomain: "", sources: [] } : "config" in options ? options.config : CHAT_CONFIG;
   if (!config) return undefined;
-  if (config.dispatch) return sessionDispatchPanel(gh, config.dispatch);
   const socketFactory = options.socketFactory ?? ((url: string) => new WebSocket(url));
   const t = { ...CHAT_TIMING, ...options.timing };
   let cleanup = () => {};
