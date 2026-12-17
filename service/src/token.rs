@@ -5,6 +5,7 @@
 //! `$GH_TOKEN`, `$GITHUB_TOKEN` or `gh auth token`.
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -45,7 +46,15 @@ pub enum TokenSource {
 
 /// The token `gh` holds for github.com.
 pub fn gh_auth_token() -> Result<String> {
-    let out = std::process::Command::new("gh")
+    gh_auth_token_from(Command::new("gh"))
+}
+
+fn gh_auth_token_from(mut gh: Command) -> Result<String> {
+    // The fallback must read the stored login, not reconsider blank overrides.
+    for name in TOKEN_ENV {
+        gh.env_remove(name);
+    }
+    let out = gh
         .args(["auth", "token", "--hostname", "github.com"])
         .output()
         .context("running `gh auth token` failed")?;
@@ -239,6 +248,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn gh_auth_token_does_not_pass_token_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '[%s] [%s]\\n' \"${GH_TOKEN-unset}\" \"${GITHUB_TOKEN-unset}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut gh = Command::new("gh");
+        gh.env("PATH", dir.path())
+            .env("GH_TOKEN", " ")
+            .env("GITHUB_TOKEN", "  ");
+        assert_eq!(gh_auth_token_from(gh).unwrap(), "[unset] [unset]");
+    }
 
     /// An Octo STS that answers each exchange with "installation-N" for the
     /// bearer token "oidc-N"'s N, and refuses others.
