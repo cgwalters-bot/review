@@ -7,7 +7,7 @@
 // leaves it waiting for the client, which comes back with the cursor of the
 // last notification it saw and gets the rest replayed. The pane only connects
 // after the operator asks it to here (Start or Attach), never on page load,
-// and it never dispatches a run while one is already live: it attaches to it.
+// and it offers an existing published session rather than dispatching beside it.
 //
 // Operator-action proposals the agent writes show as preview cards only
 // (docs/operator-actions.md); nothing the agent sends reaches a write.
@@ -60,7 +60,7 @@ export type ChatState = "none" | "starting" | "waiting" | "connected" | "ended";
 /** Run statuses of a run that hasn't finished (`completed` is the only final one). */
 export const LIVE_STATUSES: ReadonlySet<string> = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
 
-/** How many of a workflow's newest runs are looked at for a live one. */
+/** How many of a workflow's newest runs of each live status are looked at. */
 const RUNS_PER_PAGE = 10;
 /** Largest publication comment body read. */
 const MAX_COMMENT = 65536;
@@ -71,12 +71,14 @@ const TRANSCRIPT_NODES = 1000;
 const FRAME_CHARS = 512 * 1024;
 const REPLAY_CHARS = 128 * 1024;
 const REPLAY_UPDATES = 250;
+const UNNAMED_DISPATCH = "GitHub didn't return a run ID for the dispatch, so it may have started a chat. Check for a published chat, or open the workflow's runs before trying again.";
 
-export interface LiveRun {
+export interface SessionRun {
   source: ChatSource;
   id: number;
   attempt: number;
   status: string;
+  conclusion?: string | null;
   title: string;
   /** The run's page on github.com. */
   url: string;
@@ -84,11 +86,9 @@ export interface LiveRun {
   /** Where the run is, from its jobs' steps, for the status line. */
   stage: RunStage;
   items: string[];
-  createdAt?: string;
-  actor?: string;
 }
 
-const runKey = (r: LiveRun) => `${r.source.repo}/${r.id}/${r.attempt}`;
+const runKey = (r: SessionRun) => `${r.source.repo}/${r.id}/${r.attempt}`;
 
 /**
  * queued: the run hasn't started (any live status but in_progress). preparing: no job lists the tailnet step
@@ -139,44 +139,30 @@ export const CHAT_TIMING: ChatTiming = {
   reattachMs: 2_000, reattachTries: 30, statusMs: 1_000, heartbeatMs: 20_000,
 };
 
-/**
- * The endpoint a run's agent job serves, by its deterministic tailnet name.
- * Used only until the publisher's comment names one.
- */
-export function derivedEndpoint(id: number, attempt: number, domain: string): string | undefined {
-  return chatEndpoint(`wss://agentic-job-${id}-${attempt}.${domain}/`, domain);
-}
-
 type IssueComment = { body: string; user: { login: string } | null; created_at?: string; updated_at?: string };
 
+async function recentComments(gh: GitHub, issue: string): Promise<IssueComment[]> {
+  const count = (await gh.get<{ comments: number }>(issue)).data.comments;
+  const page = Math.max(1, Math.ceil(count / 100));
+  const read = async (n: number) => (await gh.get<IssueComment[]>(`${issue}/comments?per_page=100&page=${n}`)).data;
+  const last = await read(page);
+  // A new page may contain only one comment; don't lose a live publication
+  // just because it landed near the end of the preceding page.
+  return page > 1 && last.length < 100 ? [...await read(page - 1), ...last].slice(-100) : last;
+}
+
 /**
- * The newest endpoint publication for this attempt, not a previous attempt's
- * status comment. Older publishers link to the run, not the attempt, and may
- * edit their comment in place: on a rerun such a comment counts once created
- * or edited since the attempt started. A derived name counts only when both
- * its run and attempt are this one's, whatever order the comment lists
- * endpoints in; another attempt's, which an edit may leave in place, is
- * ignored. A custom host counts only when the comment names no other run's
- * endpoint and no other candidate. A newest publication that is ambiguous
- * names nothing rather than letting an older one count.
+ * A supervisor run is a chat only if its publisher names the endpoint for
+ * this run and attempt. A run URL alone also occurs for non-session runs.
  */
-function publishedEndpoint(comments: readonly IssueComment[], source: ChatSource, id: number, runUrl: string, domain: string, attempt: number, started: number): string | undefined {
-  const attemptPrefix = `${runUrl}/attempts/`;
-  const since = (at?: string) => Date.parse(at ?? "") >= started;
-  const derivedName = /^agentic-job-(\d+)-(\d+)\./;
-  const named = (endpoint: string) => derivedName.exec(new URL(endpoint).hostname);
+function publishedEndpoint(comments: readonly IssueComment[], source: ChatSource, id: number, runUrl: string, domain: string, attempt: number): string | undefined {
+  const host = `agentic-job-${id}-${attempt}-agent.${domain}`;
   for (const comment of comments.slice(-100).reverse()) {
     if (comment.user?.login !== source.publisher || typeof comment.body !== "string" || comment.body.length > MAX_COMMENT) continue;
     const urls: string[] = comment.body.match(/(?:https|wss):\/\/[^\s<>\x60)\]]+/g) ?? [];
-    const attempts = urls.filter((u) => u.startsWith(attemptPrefix));
-    if (attempts.length ? !attempts.includes(`${attemptPrefix}${attempt}`) : !urls.includes(runUrl)) continue;
-    const endpoints = [...new Set(urls.map((u) => chatEndpoint(u, domain)).filter((e): e is string => !!e))];
-    const owned = endpoints.filter((e) => named(e)?.[1] === String(id) && named(e)?.[2] === String(attempt));
-    const custom = endpoints.filter((e) => !named(e));
-    if (!owned.length && !custom.length) continue;
-    if (!attempts.length && attempt > 1 && !since(comment.created_at) && !since(comment.updated_at)) continue;
-    const otherRun = endpoints.some((e) => { const m = named(e); return m !== null && m[1] !== String(id); });
-    return owned.length === 1 ? owned[0] : !owned.length && custom.length === 1 && !otherRun ? custom[0] : undefined;
+    if (!urls.includes(runUrl)) continue;
+    const endpoints = new Set(urls.map((u) => chatEndpoint(u, domain)).filter((e): e is string => !!e && new URL(e).hostname === host));
+    if (endpoints.size) return endpoints.size === 1 ? endpoints.values().next().value : undefined;
   }
   return undefined;
 }
@@ -191,6 +177,12 @@ function publishedEndpoint(comments: readonly IssueComment[], source: ChatSource
 export const TAILNET_STEP = "Join the tailnet";
 
 type RawStep = { name: string; status: string; conclusion: string | null; started_at?: string | null };
+type RawJob = { name: string; status: string; steps?: RawStep[] };
+
+async function runJobs(gh: GitHub, base: string, id: number, attempt?: number): Promise<RawJob[]> {
+  const res = await gh.get<{ jobs?: RawJob[] }>(`${base}/actions/runs/${id}${attempt === undefined ? "" : `/attempts/${attempt}`}/jobs?per_page=100`);
+  return res.data.jobs ?? [];
+}
 
 /**
  * Where an in-progress run's agent job is: on the tailnet (working) once the
@@ -198,9 +190,8 @@ type RawStep = { name: string; status: string; conclusion: string | null; starte
  * if it failed or after, and preparing when no job lists the step, as
  * before its job starts or if the step is renamed.
  */
-async function runStage(gh: GitHub, base: string, id: number, attempt?: number): Promise<RunStage> {
-  const res = await gh.get<{ jobs?: { status: string; steps?: RawStep[] }[] }>(`${base}/actions/runs/${id}${attempt === undefined ? "" : `/attempts/${attempt}`}/jobs?per_page=100`);
-  const jobs = (res.data.jobs ?? []).filter((j) => j.steps?.some((s) => s.name === TAILNET_STEP));
+function runStage(listed: RawJob[]): RunStage {
+  const jobs = listed.filter((j) => j.steps?.some((s) => s.name === TAILNET_STEP));
   if (!jobs.length) return { phase: "preparing" };
   const stages = jobs.filter((j) => j.status !== "completed").map((j): RunStage => {
     const at = j.steps!.findIndex((s) => s.name === TAILNET_STEP);
@@ -217,7 +208,7 @@ async function runStage(gh: GitHub, base: string, id: number, attempt?: number):
 const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 /** What a live run is doing, from its jobs' steps, in a sentence. */
-export function stageText(run: Pick<LiveRun, "stage" | "status">): string {
+export function stageText(run: Pick<SessionRun, "stage" | "status">): string {
   const s = run.stage;
   switch (s.phase) {
     case "queued": return `The run is ${run.status.replace("_", " ")}.`;
@@ -229,53 +220,54 @@ export function stageText(run: Pick<LiveRun, "stage" | "status">): string {
 }
 
 /**
- * The live runs of each source's workflow, newest first, each with its
- * endpoint once its name resolves: after the agent job joined the tailnet,
- * the one the publisher's comment gives, else the one the job's name
- * implies. When the run's jobs don't say, only a published endpoint counts.
+ * Discover live chats by their endpoint publications. A pinned run is
+ * already known to be a chat (dispatched here or previously discovered),
+ * so follow it even before publication or once it finishes.
  */
-export async function findLiveRuns(gh: GitHub, config: ChatConfig, pinned?: Pick<LiveRun, "source" | "id">): Promise<LiveRun[]> {
-  type ListedRun = { id: number; run_attempt?: number; status: string; display_title: string; created_at?: string; run_started_at?: string; actor?: { login: string } };
-  const live: LiveRun[] = [];
+export async function findSessionRuns(gh: GitHub, config: ChatConfig, pinned?: Pick<SessionRun, "source" | "id">): Promise<SessionRun[]> {
+  type ListedRun = { id: number; run_attempt?: number; status: string; conclusion?: string | null; display_title: string; event: string };
+  const sessions: SessionRun[] = [];
   for (const source of pinned ? [pinned.source] : config.sources) {
     const base = `/repos/${source.repo}`;
+    // Ask for each live status: finished runs, however many, can't push a live chat off the page.
     const runs = pinned ? [(await gh.get<ListedRun>(`${base}/actions/runs/${pinned.id}`)).data]
-      : (await gh.get<{ workflow_runs: ListedRun[] }>(`${base}/actions/workflows/${source.workflow}/runs?per_page=${RUNS_PER_PAGE}&exclude_pull_requests=true`)).data.workflow_runs;
-    const found = runs.slice(0, RUNS_PER_PAGE).filter((r) => Number.isSafeInteger(r.id) && LIVE_STATUSES.has(r.status) && (!pinned || r.id === pinned.id));
+      : [...new Map((await Promise.all([...LIVE_STATUSES].map(async (status) =>
+        (await gh.get<{ workflow_runs: ListedRun[] }>(`${base}/actions/workflows/${source.workflow}/runs?event=workflow_dispatch&status=${status}&per_page=${RUNS_PER_PAGE}&exclude_pull_requests=true`)).data.workflow_runs.slice(0, RUNS_PER_PAGE))))
+        .flat().map((r) => [r.id, r])).values()].sort((a, b) => b.id - a.id);
+    const found = runs.filter((r) => Number.isSafeInteger(r.id) && r.event === "workflow_dispatch"
+      && (pinned ? r.id === pinned.id : LIVE_STATUSES.has(r.status)));
     if (!found.length) continue;
-    const issue = await gh.get<{ comments: number }>(`${base}/issues/${source.issue}`);
-    const page = Math.max(1, Math.ceil(issue.data.comments / 100));
-    const comments = await gh.get<IssueComment[]>(`${base}/issues/${source.issue}/comments?per_page=100&page=${page}`);
+    const comments = found.some((r) => LIVE_STATUSES.has(r.status)) ? await recentComments(gh, `${base}/issues/${source.issue}`) : [];
     for (const run of found) {
       const url = `https://github.com/${source.repo}/actions/runs/${run.id}`;
       const attempt = Number.isSafeInteger(run.run_attempt) && run.run_attempt! > 0 ? run.run_attempt! : 1;
-      const listed = await runStage(gh, base, run.id, pinned || attempt > 1 ? attempt : undefined);
+      const named = publishedEndpoint(comments, source, run.id, url, config.tailnetDomain, attempt);
+      if (!named && !pinned) continue;
+      const listed = LIVE_STATUSES.has(run.status) ? runStage(await runJobs(gh, base, run.id, pinned || attempt > 1 ? attempt : undefined)) : { phase: "left" } as const;
       // A run held as waiting or pending may still have its agent job up.
       const stage: RunStage = listed.phase === "preparing" && run.status !== "in_progress" ? { phase: "queued" } : listed;
-      const started = Date.parse(run.run_started_at ?? "");
-      const attemptStart = started > Date.parse(run.created_at ?? "") ? started : NaN;
-      const named = publishedEndpoint(comments.data, source, run.id, url, config.tailnetDomain, attempt, attemptStart);
-      const items = [...new Set(comments.data.slice(-100).filter((c) => (c.user?.login === source.publisher || c.user?.login === OPERATOR) && typeof c.body === "string" && c.body.length <= MAX_COMMENT && c.body.match(/https:\/\/[^\s<>\x60)\]]+/g)?.some((u) => u === url || u === `${url}/attempts/${attempt}`))
+      const items = [...new Set(comments.slice(-100).filter((c) => (c.user?.login === source.publisher || c.user?.login === OPERATOR) && typeof c.body === "string" && c.body.length <= MAX_COMMENT && c.body.match(/https:\/\/[^\s<>\x60)\]]+/g)?.some((u) => u === url || u === `${url}/attempts/${attempt}`))
         .flatMap((c) => [
           ...(c.body.match(/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+#[1-9]\d{0,9}(?!\d)/g) ?? []).map(publicItemRef),
           ...(c.body.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/[1-9]\d{0,9}(?!\d)/g) ?? []).map((u) => chatItem(u, "")?.ref),
         ]).filter((r): r is string => !!r))];
-      const endpoint = stage.phase === "working" ? named ?? derivedEndpoint(run.id, attempt, config.tailnetDomain)
-        : stage.phase === "preparing" || stage.phase === "queued" ? named : undefined;
-      live.push({ source, id: run.id, attempt, status: run.status, title: String(run.display_title ?? ""), url, stage, items, ...(run.created_at ? { createdAt: run.created_at } : {}), ...(run.actor ? { actor: run.actor.login } : {}), ...(endpoint ? { endpoint } : {}) });
+      const endpoint = stage.phase === "working" ? named : undefined;
+      sessions.push({ source, id: run.id, attempt, status: run.status, title: String(run.display_title ?? ""), url, stage, items, ...(run.conclusion !== undefined ? { conclusion: run.conclusion } : {}), ...(endpoint ? { endpoint } : {}) });
     }
   }
-  return live;
+  return sessions;
 }
 
 /**
  * Dispatch a source's workflow. GitHub answers 204, or 200 with the new
- * run's id when it chooses to say; the id is returned when given.
+ * run's id when it chooses to say; the id is returned when given. A
+ * failure that leaves it unknown whether GitHub took the dispatch (no
+ * answer, a timeout, a server error) is returned as unnamed too.
  */
 export async function dispatchSession(gh: GitHub, source: ChatSource, item: ChatItem | undefined): Promise<number | undefined> {
   const path = `/repos/${source.repo}/actions/workflows/${source.workflow}/dispatches`;
   const ref = source.ref ?? DEFAULT_REF;
-  const inputs = sessionInputs(item);
+  const inputs = { session: "true", ...sessionInputs(item) };
   // A reference to a private repository is private too; workflow inputs are public.
   if (item) {
     const visibility = await gh.get<{ private: boolean }>(`/repos/${item.ref.split("#")[0]!}`);
@@ -296,6 +288,8 @@ export async function dispatchSession(gh: GitHub, source: ChatSource, item: Chat
     if (e instanceof GitHubError && (e.status === 403 || e.status === 404)) {
       throw new Error(`Starting a session needs a token with Actions read and write access on ${source.repo}. ${e.message}`);
     }
+    // Only a refusal (4xx) says nothing was dispatched.
+    if (!(e instanceof GitHubError) || e.status >= 500) return undefined;
     throw e;
   }
 }
@@ -549,9 +543,15 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
     let state: ChatState = "none";
     /** The operator asked this tab to attach (Start or Attach); only then does it connect. */
     let armed = false;
-    let run: LiveRun | undefined;
-    /** Set while the run we wait for is one we dispatched: when, and its id once known. */
-    let dispatched: { at: number; source: ChatSource; id?: number; published?: boolean } | undefined;
+    let run: SessionRun | undefined;
+    /**
+     * A run whose ID GitHub returned at dispatch, kept until it finishes or
+     * is left or ended here, even after polling gives up, so a chat queued
+     * for long is still checked, attached and ended by its ID.
+     */
+    let dispatched: { at: number; source: ChatSource; id: number; published?: boolean } | undefined;
+    /** The source of a dispatch GitHub didn't name: Start asks before another until the operator agrees. */
+    let unconfirmed: ChatSource | undefined;
     /** Runs whose session this tab ended or saw end: never attach to them again. */
     const finished = new Set<string>();
     /** Replay state belongs to a single run attempt and ACP session. */
@@ -593,13 +593,13 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
     let seen = false;
 
     /** Whether a run is about this drawer's item, or, for a plain chat, about none. */
-    const matches = (r: LiveRun) => item ? r.items.includes(item.ref) : !r.items.length;
+    const matches = (r: SessionRun) => item ? r.items.includes(item.ref) : !r.items.length;
     const source =() => config.sources[Number(sourceSelect.value)] ?? config.sources[0]!;
     const schedule = (fn: () => void, ms: number) => { clearTimeout(timer); timer = setTimeout(fn, ms); };
     const say = (text: string) => { status.textContent = text; };
 
     const controls = () => {
-      const other = !!run && !matches(run) && run.id !== dispatched?.id;
+      const other = state !== "ended" && !!run && !matches(run) && run.id !== dispatched?.id;
       pane.dataset.state = state;
       badge.dataset.state = state;
       badge.textContent = state === "none" || armed || state === "connected" || state === "ended" ? STATE_TEXT[state] : `${STATE_TEXT[state]} · not attached`;
@@ -633,7 +633,11 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       answer.hidden = !item?.answer;
       answer.disabled = !answering || answerBusy || answered;
       if (run) { runLink.href = run.url; runLink.textContent = `Run ${run.id}${run.title ? `: ${run.title}` : ""}`; runLink.hidden = false; }
-      else runLink.hidden = true;
+      else if (unconfirmed) {
+        runLink.href = `https://github.com/${unconfirmed.repo}/actions/workflows/${unconfirmed.workflow}`;
+        runLink.textContent = "Open supervisor workflow runs";
+        runLink.hidden = false;
+      } else runLink.hidden = true;
       body.hidden = state === "none" && !input.value && !log.childElementCount && !pane.classList.contains("chat-full");
       if (suspended) for (const c of [provider, sourceSelect, start, check, full, disconnect, existing, end, input, send, cancel, answer]) c.disabled = true;
     };
@@ -744,28 +748,27 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       } finally { replaying = false; }
     };
 
-    const sameRun = (a: LiveRun, b: LiveRun) => a.id === b.id && a.source.repo === b.source.repo;
+    const sameRun = (a: SessionRun, b: Pick<SessionRun, "source" | "id">) => a.id === b.id && a.source.repo === b.source.repo;
 
     /**
      * The live run to show or attach to: the one already followed or
      * dispatched here, else the oldest one in progress (a newer one is
-     * queued behind it), else the newest.
+     * queued behind it), else the newest. Unless pinned or `keepEnded`, a
+     * dispatched run that has finished is let go and the sources are listed again.
      */
-    const detect = async (pinned?: LiveRun): Promise<LiveRun | undefined> => {
-      const runs = (await findLiveRuns(gh, config, pinned)).filter((r) => !finished.has(runKey(r)));
-      if (dispatched) {
-        const d = dispatched;
-        // Older APIs return only 204, naming no run. A new run by the operator
-        // may then be another tab's dispatch, so it is only offered, never
-        // pinned or associated: poll hands the choice to Attach existing session.
-        if (d.id === undefined) {
-          return runs.find((r) => r.source.repo === d.source.repo && r.source.workflow === d.source.workflow
-            && r.actor === OPERATOR && Date.parse(r.createdAt ?? "") >= Math.floor(d.at / 1000) * 1000);
-        }
+    const detect = async (pinned?: Pick<SessionRun, "source" | "id">, keepEnded = false): Promise<SessionRun | undefined> => {
+      const d = dispatched;
+      let runs: SessionRun[];
+      try { runs = (await findSessionRuns(gh, config, pinned ?? d)).filter((r) => !finished.has(runKey(r))); }
+      catch (e) { throw d && !pinned ? new Error(`Couldn't read run ${d.id}, started here: ${message(e)}`) : e; }
+      if (d && (!pinned || pinned.id === d.id)) {
         const found = runs.find((r) => r.id === d.id);
-        if (found && !run) run = found;
-        if (found && item && !disposed && dispatched === d && !found.items.includes(item.ref)) {
-          // session.yml publishes the endpoint, not its prompt. Keep the item
+        if (!pinned && (!found || !keepEnded && !LIVE_STATUSES.has(found.status))) {
+          if (dispatched === d) dispatched = undefined;
+          return detect();
+        }
+        if (found?.endpoint && item && !disposed && dispatched === d && !found.items.includes(item.ref)) {
+          // The publisher names the endpoint, not its prompt. Keep the item
           // association on that same issue, as the operator, for future Attach.
           if (!d.published) await gh.send("POST", `/repos/${found.source.repo}/issues/${found.source.issue}/comments`, { body: `Context: ${item.ref}.\n\nSession: ${found.url}` });
           d.published = true;
@@ -781,11 +784,16 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       const gen = ++generation;
       working = true; controls();
       try {
-        const found = await detect();
+        // A run named here that has finished since polling stopped ends as polling would end it.
+        const found = await detect(undefined, true);
         if (gen !== generation || disposed) return;
+        if (found && !LIVE_STATUSES.has(found.status)) { await ended(gen, found); return; }
         run = found;
-        if (!found) go(state === "ended" ? "ended" : "none", state === "ended" ? status.textContent ?? "" : "No session is running. Start one to talk to it.");
-        else go(found.endpoint ? "waiting" : "starting", !matches(found) ?"A session is live about another or unknown item. Attach existing session or end its run before starting another." : `A session run is ${found.status.replace("_", " ")}. ${found.stage.phase === "queued" ? "" : `${stageText(found)} `}Attach to talk to it.`);
+        if (!found) go(state === "ended" ? "ended" : "none", state === "ended" ? status.textContent ?? "" : unconfirmed ? UNNAMED_DISPATCH : "No session is running. Start one to talk to it.");
+        else {
+          const text = !matches(found) && found.id !== dispatched?.id ? "A session is live about another or unknown item. Attach existing session or end its run before starting another." : `A session run is ${found.status.replace("_", " ")}. ${found.stage.phase === "queued" ? "" : `${stageText(found)} `}Attach to talk to it.`;
+          go(found.endpoint ? "waiting" : "starting", unconfirmed ? `${text} ${UNNAMED_DISPATCH}` : text);
+        }
       } catch (e) { if (gen === generation) say(message(e)); }
       finally { if (gen === generation) { working = false; controls(); } }
     };
@@ -802,43 +810,77 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
      * may still be running): stop dialing, and keep the run shown, cancellable
      * and never finished, so Start can't dispatch a second run beside it.
      */
-    const jobLeft = (found: LiveRun) => {
+    const jobLeft = (found: SessionRun) => {
       run = found;
       armed = false; tries = 0; dispatched = undefined; clearTimeout(timer);
       go("starting", `${stageText(found)} Its run is still ${found.status.replace("_", " ")}; End run cancels it, or Check again later.`);
     };
 
+    /** A run that finished before its session was reached: end it with its link, and say if the supervisor declined it. */
+    const ended = async (gen: number, found: SessionRun) => {
+      let declined = false;
+      if (found.conclusion === "failure" && found.id === dispatched?.id) {
+        try {
+          const jobs = await runJobs(gh, `/repos/${found.source.repo}`, found.id, found.attempt);
+          declined = jobs.some((job) => job.name === "health" && job.steps?.some((step) => step.name === "Fail a manual prompt the trigger declined" && step.conclusion === "failure"));
+        } catch { /* The run link still shows the reason for the failure. */ }
+      }
+      if (gen !== generation || disposed) return;
+      run = found;
+      endRun(declined
+        ? "The supervisor declined this chat, likely because another supervisor agent is active. Start again when that run ends."
+        : "The run finished before its session could be reached. See the run for details, or Start again.");
+    };
+
     /** starting: poll for the run and its endpoint, backing off, for at most startLimitMs. */
     const poll = async (gen: number) => {
       if (gen !== generation || disposed) return;
-      let found: LiveRun | undefined;
+      let found: SessionRun | undefined;
       let read = true;
       // A failed read says nothing about the run: poll again.
-      try { found = await detect(run); }
+      try { found = await detect(run ?? dispatched); }
       catch (e) { read = false; if (gen !== generation || disposed) return; say(`${message(e)} (retrying)`); }
       if (gen !== generation || disposed) return;
+      if (found?.status === "completed") { await ended(gen, found); return; }
       if (read && run && (!found || !sameRun(found, run))) {
         endRun("The run finished before its session could be reached.");
         return;
       }
       if (read && run && found?.stage.phase === "left") { jobLeft(found); return; }
-      if (found && dispatched && dispatched.id === undefined) {
-        armed = false; dispatched = undefined; run = found;
-        go(found.endpoint ? "waiting" : "starting", "GitHub didn't say which run this dispatch started, and another tab may have started one. If the linked run is yours, Attach existing session; otherwise Check again.");
-        return;
-      }
       if (found) {
         run = found;
         if (found.endpoint) { wait(gen); return; }
         say(`${stageText(found)} Not connecting yet: waiting for its session endpoint…`);
       }
       if (Date.now() > deadline || (!run && dispatched && Date.now() > dispatched.at + t.appearLimitMs)) {
-        armed = false; dispatched = undefined;
+        // The dispatched run's ID stays, so Check, Attach and End run still find it.
+        armed = false;
         go(run ? "starting" : "none", run ? "Gave up waiting for the session endpoint; Attach to wait again." : "No session run appeared; check the workflow's runs, then Start again.");
         return;
       }
       controls();
       schedule(() => void poll(gen), delay);
+      delay = Math.min(t.pollMaxMs, Math.round(delay * 1.5));
+    };
+
+    /**
+     * After a dispatch GitHub didn't name: look for a published chat until
+     * appearLimitMs after `at`, backing off, and offer Attach for the first
+     * one found without taking it for the dispatched run.
+     */
+    const watch = async (gen: number, at: number) => {
+      if (gen !== generation || disposed) return;
+      let found: SessionRun | undefined;
+      try { found = await detect(); }
+      catch (e) { if (gen !== generation || disposed) return; say(`${message(e)} (retrying)`); }
+      if (gen !== generation || disposed) return;
+      if (found) {
+        run = found;
+        go(found.endpoint ? "waiting" : "starting", `A chat is published, but it may not be the one just dispatched. Attach to talk to it. ${UNNAMED_DISPATCH}`);
+        return;
+      }
+      if (Date.now() > at + t.appearLimitMs) { go("none", UNNAMED_DISPATCH); return; }
+      schedule(() => void watch(gen, at), delay);
       delay = Math.min(t.pollMaxMs, Math.round(delay * 1.5));
     };
 
@@ -866,14 +908,14 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         const giveUp = () => recovering ? tries > t.reattachTries : Date.now() >= deadline;
         const refresh = async () => {
           if (gen !== generation || disposed || !pinned) return;
-          let found: LiveRun | undefined;
+          let found: SessionRun | undefined;
           try { found = await detect(pinned); }
           catch {
             // A failed read does not tell us the endpoint went away.
             found = pinned;
           }
           if (gen !== generation || disposed) return;
-          if (!found || found.attempt !== pinned.attempt) {
+          if (!found || found.status === "completed" || found.attempt !== pinned.attempt) {
             endMessage(); endRun("The session run ended."); return;
           }
           if (found.stage.phase === "left") { endMessage(); jobLeft(found); return; }
@@ -999,7 +1041,7 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       controls();
     };
 
-    const begin = async (attach?: LiveRun, allowOther = false) => {
+    const begin = async (attach?: SessionRun, allowOther = false) => {
       if (working || armed || client || disposed || suspended || restored) return;
       const gen = ++generation;
       if (sessions) {
@@ -1009,9 +1051,17 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       armed = true; working = true;
       go(state, "Looking for a live session run…");
       try {
-        const found = await detect(attach);
+        let found: SessionRun | undefined;
+        try { found = await detect(attach); }
+        catch (e) {
+          // The run started here may still become a chat: start another only if the operator says so.
+          const d = dispatched;
+          if (attach || !d || gen !== generation || disposed || !confirm(`${message(e)}. It may still start a chat. Start another session anyway?`)) throw e;
+          if (dispatched === d) dispatched = undefined;
+          found = await detect();
+        }
         if (gen !== generation || disposed) return;
-        if (attach && !found) {
+        if (attach && (!found || found.status === "completed")) {
           endRun("The session run ended. Check for another live run.");
           return;
         }
@@ -1033,11 +1083,30 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         if (found?.endpoint) wait(gen);
         else if (found) startPolling(gen, `${stageText(found)} Not connecting yet: waiting for its session endpoint…`);
         else {
+          // The unconfirmed dispatch may yet publish its chat; only a person
+          // who checked its runs should start another beside it.
+          if (unconfirmed && !confirm("GitHub didn't say whether the last dispatch started a chat, and it may not be listed yet. Start another session anyway?")) {
+            armed = false;
+            go("none", "Not started. Check for a published chat, or open the workflow's runs before trying again.");
+            return;
+          }
+          unconfirmed = undefined;
           const src = source();
           const at = Date.now();
           const id = await dispatchSession(gh, src, item);
           if (gen !== generation || disposed) return;
-          dispatched = { at, source: src, ...(id !== undefined ? { id } : {}) };
+          if (id === undefined) {
+            // Older APIs return 204 without a run ID, and a lost answer has
+            // none either. Don't guess from other dispatches: offer any chat
+            // published meanwhile for the operator to attach.
+            armed = false;
+            unconfirmed = src;
+            delay = t.pollMs;
+            go("none", `${UNNAMED_DISPATCH} Looking for a published chat…`);
+            schedule(() => void watch(gen, at), delay);
+            return;
+          }
+          dispatched = { at, source: src, id };
           startPolling(gen, `Dispatched ${src.workflow} on ${src.repo}; waiting for the run to start…`);
         }
       } catch (e) {
@@ -1207,7 +1276,7 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
     pane.append(
       h("div", { class: "chat-head" }, title, badge, close),
       h("div", { class: "chat-bar" }, provider, sourceSelect, start, check, full, disconnect, existing, end),
-      h("p", { class: "note" }, sessions ? "Uses the configured service bridge, never your GitHub token. No automatic reconnect or transcript replay." : "Uses your tailnet login, never your GitHub token. Leave keeps a replay-capable session alive; Disconnect or End session ends the session."),
+      h("p", { class: "note" }, sessions ? "Uses the configured service bridge, never your GitHub token. No automatic reconnect or transcript replay." : "This chat is public. Do not share anything that cannot be published. Ending the conversation doesn't cancel what the supervisor has already been asked to do, which may still be applied afterwards. Uses your tailnet login, never your GitHub token. Leave keeps a replay-capable session alive; Disconnect or End session ends the session."),
       status, runLink, context, body,
     );
     /** The item, what its card asks (as read now, for an answer) and its public links. */

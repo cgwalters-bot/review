@@ -42,16 +42,34 @@ available, but Send waits for idle. Before an initial attach, the drawer
 backs off for up to 30 minutes because older bridges may not serve until
 their first turn ends.
 
-Live replay requires a workflow that permits listening sessions and runs a
-bridge with replay and status support. The configured tracker `session.yml`
-requests `session: true`, which its shared wrapper currently refuses. The
-wire contract alone does not make replay available from the default source.
+The direct drawer starts a public chat by dispatching the tracker's
+`supervisor.yml` with `session: true`. It sends the selected inference pool
+and a first message, leaving the idle timeout to `session.json`. The drawer
+only discovers manual runs that `github-actions[bot]` has published an
+endpoint for on the configured issue. The comment links to the run and names
+its agent host (`agentic-job-ID-ATTEMPT-agent`), so an earlier attempt's
+publication does not count. It lists runs by live status, so finished runs
+can't push a live chat out of view. The drawer waits for the agent job to join the
+tailnet before connecting. If the supervisor declines a dispatch, the
+drawer links to the finished run and offers to start again. To retry a
+failed chat run, use **Re-run all jobs**: re-running only the failed job
+doesn't publish its endpoint again, so the drawer never finds it. A run GitHub
+named at dispatch is followed by its ID until it finishes, even after the
+drawer stops polling, so a long-queued chat can still be checked, attached
+or ended; if its state can't be read, Start asks before dispatching another.
+If GitHub accepts a dispatch without naming its run, or its answer is lost
+(no answer, a timeout or a server error), the drawer keeps
+warning, and Start asks before dispatching another, until the operator
+agrees, since the first may not be listed yet. For two minutes it also looks
+for a published chat and offers to attach it, without claiming it is the one
+just started.
 
-On a rerun the drawer uses a published endpoint with a link to the current
-attempt, or a run-only link in a comment created or edited since the attempt
-started. Another attempt's derived name (`agentic-job-ID-ATTEMPT`), which an
-edit may leave in place, never counts; a custom host name left in an edited
-comment can't be told apart from the current one.
+Supervisor chats need the tracker's comment hand-back mode: with
+`SUPERVISOR_HANDBACK=artifact` the workflow refuses every session. They also
+rely on `supervisor.yml` queueing a dispatch behind a running pass instead
+of replacing a waiting one; the drawer does not check for pending runs.
+`session.yml` chats are no longer discovered; one still running can be
+ended from its run's page.
 
 Tracks
 [cgwalters-bot/cgwalters-bot#8](https://github.com/cgwalters-bot/cgwalters-bot/issues/8)
