@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import { JSDOM } from "jsdom";
-import { AcpClient, TAILNET_STEP, chatPanel, dispatchSession, findSessionRuns, stageText, type ChatTiming, type RunStage } from "../src/github/chat.ts";
+import { AcpClient, CHAT_TIMING, TAILNET_STEP, chatPanel, dispatchSession, findSessionRuns, stageText, type ChatTiming, type RunStage } from "../src/github/chat.ts";
 import { CHAT_CONFIG, chatEndpoint, parseChatConfig, type ChatConfig } from "../src/github/chatconfig.ts";
 import { GitHub } from "../src/github/api.ts";
 import { MaybeSentError } from "../src/github/backend.ts";
@@ -1082,6 +1082,40 @@ it("can cancel the turn and close normally while Send waits for idle", async (te
   assert.equal(m.sockets[0]!.closeCode, 1000);
   assert.equal(m.state(), "ended");
   assert.ok(!t.calls.some((c) => c.url.endsWith("/cancel")));
+});
+
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+it("backs off status polls and enables Send when a quiet turn finishes", async (test) => {
+  test.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const waits = [1, 2, 4, 8, 16, ...Array<number>(13).fill(20)]; // Last busy reply at 4:51.
+  const m = mount(tracker([run("in_progress")], [statusComment(RUN)]).gh, [], { statusMs: CHAT_TIMING.statusMs }, (s) => {
+    s.status = Array<boolean>(waits.length + 1).fill(true);
+  });
+  test.after(() => m.panel.dispose());
+  await flush();
+  m.button(/^Attach$/).click();
+  await flush();
+  const s = m.sockets[0]!;
+  const polls = () => s.sent.filter((x) => x.method === "_session/status").length;
+  const send = m.button(/^Send$/);
+  assert.equal(polls(), 1);
+  for (const [i, wait] of waits.entries()) {
+    test.mock.timers.tick(wait * 1_000 - 1);
+    await flush();
+    assert.equal(polls(), i + 1);
+    test.mock.timers.tick(1);
+    await flush();
+    assert.equal(polls(), i + 2);
+    assert.equal(send.disabled, true);
+  }
+  test.mock.timers.tick(4_000); // The turn finishes at 4:55.
+  s.status = [false];
+  test.mock.timers.tick(16_000); // The next poll sees idle at 5:11.
+  await flush();
+  assert.equal(send.disabled, false);
+  assert.equal(m.sockets.length, 1);
+  assert.equal(s.closed, false);
 });
 
 it("ends recovery when the pinned endpoint is gone and never dispatches from Attach", async (test) => {

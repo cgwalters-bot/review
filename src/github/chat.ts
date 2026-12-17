@@ -125,7 +125,9 @@ export interface ChatTiming {
    */
   reattachMs: number;
   reattachTries: number;
+  /** First wait between status polls during an attached turn; it grows to statusMaxMs. */
   statusMs: number;
+  statusMaxMs: number;
   heartbeatMs: number;
 }
 
@@ -137,7 +139,8 @@ export const CHAT_TIMING: ChatTiming = {
   openTimeoutMs: 15_000,
   attachTimeoutMs: 120_000,
   startupRetryMs: 5_000, startupRetryMaxMs: 60_000, startupLimitMs: 30 * 60_000,
-  reattachMs: 2_000, reattachTries: 30, statusMs: 1_000, heartbeatMs: 20_000,
+  reattachMs: 2_000, reattachTries: 30,
+  statusMs: 1_000, statusMaxMs: 20_000, heartbeatMs: 20_000,
 };
 
 type IssueComment = { body: string; user: { login: string } | null; created_at?: string; updated_at?: string };
@@ -1015,6 +1018,7 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
           dispatched = undefined;
           controls();
           if (self.canResume) {
+            let statusDelay = t.statusMs;
             while (client === self && !closing) {
               const running = await self.running(t.attachTimeoutMs);
               if (client !== self || closing) return;
@@ -1024,7 +1028,8 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
               awaitingTurn = true;
               say("Attached; waiting for the agent's turn to finish…");
               controls();
-              await new Promise((r) => setTimeout(r, t.statusMs));
+              await new Promise((r) => setTimeout(r, statusDelay));
+              statusDelay = Math.min(t.statusMaxMs, statusDelay * 2);
             }
             if (client !== self || closing) return;
             awaitingTurn = false;
