@@ -1,8 +1,8 @@
-//! Where the GitHub token comes from. Never a flag or environment value,
-//! which leak into process listings and crash reports: a file, reread for
-//! every request so a rotated Secret takes effect; an Octo STS exchange of
-//! the pod's service-account token for a short-lived installation token;
-//! or, for local runs, `gh auth token`.
+//! Where the GitHub token comes from. Never a flag, which leaks into process
+//! listings: a file, reread for every request so a rotated Secret takes
+//! effect; an Octo STS exchange of the pod's service-account token for a
+//! short-lived installation token; or, for local and container runs,
+//! `$GH_TOKEN`, `$GITHUB_TOKEN` or `gh auth token`.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -29,26 +29,49 @@ const MAX_EXCHANGE_BODY: usize = 64 * 1024;
 // bounds. Count raw bytes, including whitespace, before decoding or trimming.
 const MAX_TOKEN_FILE: usize = 64 * 1024;
 
+/// Environment variables that may hold the token, in the order tried.
+const TOKEN_ENV: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
+
+const NO_TOKEN: &str = "no GitHub token: give --github-token-file (or $GITHUB_TOKEN_FILE), \
+    the --octo-sts-* options, $GH_TOKEN or $GITHUB_TOKEN, or log in with `gh auth login`";
+
 pub enum TokenSource {
-    /// A token read once at startup, from `gh auth token`.
+    /// A token read once at startup, from the environment or `gh auth token`.
     Fixed(String),
     /// A file holding the token, reread for every request.
     File(PathBuf),
     OctoSts(OctoSts),
 }
 
+/// The token `gh` holds for github.com.
+pub fn gh_auth_token() -> Result<String> {
+    let out = std::process::Command::new("gh")
+        .args(["auth", "token", "--hostname", "github.com"])
+        .output()
+        .context("running `gh auth token` failed")?;
+    let t = String::from_utf8(out.stdout).unwrap_or_default();
+    if !out.status.success() || t.trim().is_empty() {
+        bail!("`gh auth token` gave none");
+    }
+    Ok(t.trim().to_owned())
+}
+
 impl TokenSource {
-    /// The local convenience: the token `gh` holds for github.com.
-    pub fn gh() -> Result<Self> {
-        let out = std::process::Command::new("gh")
-            .args(["auth", "token", "--hostname", "github.com"])
-            .output()
-            .context("no token source given, and running `gh auth token` failed")?;
-        let t = String::from_utf8(out.stdout).unwrap_or_default();
-        if !out.status.success() || t.trim().is_empty() {
-            bail!("no token source given, and `gh auth token` gave none");
+    /// With no configured source: the first of [`TOKEN_ENV`] that `env`
+    /// gives non-empty, else `gh`'s token.
+    pub fn local(
+        env: impl Fn(&str) -> Option<String>,
+        gh: impl FnOnce() -> Result<String>,
+    ) -> Result<Self> {
+        let from_env = TOKEN_ENV
+            .iter()
+            .filter_map(|name| env(name))
+            .map(|t| t.trim().to_owned())
+            .find(|t| !t.is_empty());
+        match from_env {
+            Some(t) => Ok(Self::Fixed(t)),
+            None => gh().map(Self::Fixed).context(NO_TOKEN),
         }
-        Ok(Self::Fixed(t.trim().to_owned()))
     }
 
     pub async fn token(&self) -> Result<String> {
