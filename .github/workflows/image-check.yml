@@ -41,3 +41,22 @@ jobs:
       - run: |
           podman build -f service/Containerfile -t control-app .
           podman run --rm --read-only control-app --help
+      # Start it as service/README.md documents, with a dummy token GitHub
+      # answers 401 to: the app and its docs must be served anyway, and the
+      # token must not show up in the log.
+      - env:
+          GH_TOKEN: image-check-dummy-token
+        run: |
+          podman run -d --name control-app -p 127.0.0.1:8080:8080 -e GH_TOKEN control-app
+          trap 'podman rm -f control-app > /dev/null' EXIT
+          check() {
+            curl -fsS --retry 30 --retry-delay 1 --retry-all-errors --max-time 5 -o /dev/null http://127.0.0.1:8080/healthz || return
+            for path in / /docs/index.html; do
+              curl -sS --max-time 5 -o /dev/null -w '%{http_code} %{content_type}\n' "http://127.0.0.1:8080$path" | grep -q '^200 text/html' || { echo "::error::$path is not a 200 HTML page"; return 1; }
+            done
+            # The first refresh logs its 401s before publishing generation 1.
+            timeout 60 bash -c 'until curl -sS --max-time 5 http://127.0.0.1:8080/api/v1/state | grep -Eq "\"generation\": *[1-9]"; do sleep 1; done' || { echo "::error::no refresh finished"; return 1; }
+            log=$(podman logs control-app 2>&1) || return
+            ! grep -qF "$GH_TOKEN" <<< "$log" || { echo "::error::the token is in the log"; return 1; }
+          }
+          check || { podman logs control-app; exit 1; }
