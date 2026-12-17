@@ -526,7 +526,7 @@ it("offers a chat published after an unnamed dispatch without claiming it", asyn
   m.button(/^Start session$/).click();
   await until("published chat offered", () => !m.button(/Attach existing/).hidden);
   assert.match(m.status(), /may not be the one just dispatched/);
-  assert.match(m.status(), /didn't return a run ID/);
+  assert.match(m.status(), /last dispatch may still start a chat/);
   assert.equal(m.sockets.length, 0);
   m.button(/Attach existing/).click();
   await until("connected", () => m.state() === "connected");
@@ -584,10 +584,10 @@ it("keeps the unnamed dispatch warning past any published run until the operator
   t.world.runs = [run("in_progress")];
   t.world.comments.push(endpointComment(RUN));
   m.button(/^Check$/).click();
-  await until("published run shown", () => !m.button(/^Check$/).disabled && /Attach existing.*didn't return a run ID/.test(m.status()));
+  await until("published run shown", () => !m.button(/^Check$/).disabled && /Attach existing.*last dispatch may still start a chat/.test(m.status()));
   t.world.runs = [];
   m.button(/^Check$/).click();
-  await until("run gone", () => !m.button(/^Check$/).disabled && /^GitHub didn't return a run ID/.test(m.status()));
+  await until("run gone", () => !m.button(/^Check$/).disabled && /^The last dispatch may still start a chat/.test(m.status()));
   assert.equal(t.dispatches().length, 1);
 });
 
@@ -613,6 +613,34 @@ it("keeps a named run's ID after polling stops, and asks before starting another
   answer = true;
   m.button(/End run/).click();
   await until("cancelled", () => t.calls.some((c) => c.method === "POST" && c.url.endsWith(`/actions/runs/${RUN}/cancel`)));
+  assert.equal(t.dispatches().length, 1);
+});
+
+it("links a named run never read before polling stopped, and Leave stops following it without cancelling or forgetting it", async (test) => {
+  const t = tracker([], [], [{ status: 200, body: { workflow_run_id: RUN } }]);
+  t.world.onDispatch = () => { t.world.failRuns = 1_000; };
+  const m = mount(t.gh, [], { appearLimitMs: 20 });
+  const asked: string[] = [];
+  Object.assign(globalThis, { confirm: (text: string) => { asked.push(text); return false; } });
+  test.after(() => m.panel.dispose());
+  await until("initial look", () => !m.button(/^Start session$/).disabled);
+  m.button(/^Start session$/).click();
+  await until("polling gave up", () => /No session run appeared/.test(m.status()));
+  assert.match(m.pane().querySelector<HTMLAnchorElement>(".chat-run")!.href, new RegExp(`/actions/runs/${RUN}$`));
+  const second = { ref: "public/project#158", title: "A second item" };
+  m.panel.open(second);
+  assert.match(m.status(), /current session/);
+  assert.equal(m.button(/^Leave$/).hidden, false);
+  m.button(/^Leave$/).click();
+  m.panel.open(second);
+  assert.equal(m.pane().querySelector("h2")?.textContent, second.title);
+  await until("second item's look", () => !m.button(/^Check$/).disabled);
+  assert.equal(t.calls.filter((c) => c.method === "POST" && c.url.endsWith("/cancel")).length, 0);
+  assert.equal(t.dispatches().length, 1);
+  // The run left may still become a chat: Start asks, and declining dispatches nothing.
+  m.button(/^Start session$/).click();
+  await until("start declined", () => !m.button(/^Start session$/).disabled && /Not started/.test(m.status()));
+  assert.equal(asked.length, 1);
   assert.equal(t.dispatches().length, 1);
 });
 

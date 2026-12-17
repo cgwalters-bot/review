@@ -15,15 +15,10 @@ import { fencedJson, isObject, type RawComment, str, time } from "./heartbeat.ts
 import config from "./usage-config.json" with { type: "json" };
 
 /**
- * Where Mistral's monthly allowance is configured, when the snapshot
- * carries none: a pools file whose "mistral" pool has an "allowance".
  * `cost` is the repository and branch whose cost/ holds agent-board's
  * daily cost reports. null leaves that source unconfigured.
  */
-export const USAGE_CONFIG = config as { mistralAllowance: { repo: string; path: string } | null; cost: { repo: string; ref: string } | null };
-
-/** A contents or blob API's base64 content, as UTF-8 text. */
-export const decodeBase64 = (content: string): string => new TextDecoder().decode(Uint8Array.from(atob(content.replace(/\s/g, "")), (c) => c.charCodeAt(0)));
+export const USAGE_CONFIG = config as { cost: { repo: string; ref: string } | null };
 
 /** The comment's first line. */
 export const USAGE_MARKER = "<!-- bot-usage v1 -->";
@@ -39,11 +34,6 @@ const MAX_WORKERS = 32;
 const MAX_TOKENS = 1e15;
 /** A percent used can pass 100 a little, when usage runs past the cap. */
 const MAX_PERCENT = 1000;
-/** Dollars, of an allowance, a spend or a price per million tokens, past this are nonsense. */
-const MAX_USD = 1e9;
-/** Mistral models priced or counted; more are dropped. */
-const MAX_MODELS = 32;
-const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 /**
  * Runs read from a snapshot; the rest are dropped. A day's runs are a few
  * dozen, and the comment itself is capped at 32 KiB by the publisher.
@@ -140,42 +130,6 @@ export function poolPace(pool: PoolReading): PoolPace {
 }
 
 /**
- * Spend against Mistral's monthly allowance. The allowance, its reset and
- * the prices are the publisher's configuration, carried in the snapshot,
- * so none of them is a constant here.
- */
-export interface MistralAllowance {
-  limitUsd: number;
-  resetsAt: string;
-  spentUsd: number;
-  /** Worked out from tokens and the published prices, not Mistral's own figure. */
-  estimated: boolean;
-  /** Models with tokens but no price, left out of an estimate. */
-  unpriced: string[];
-  /** An estimate that left out any entry (unpriced, malformed or past the cap): the spend is at least this. */
-  lowerBound: boolean;
-}
-
-/** Mistral has no plan window, so no percent or pace: the broker's counters since it started, and the allowance when one is configured. */
-export interface MistralUsage {
-  requests: number;
-  tokens: number;
-  allowance?: MistralAllowance;
-  /** The allowance from the pools file, for a snapshot that carries none: what is allowed, but no spend. */
-  budget?: MistralBudget;
-}
-
-export interface MistralBudget {
-  limitUsd: number;
-  /** The start of the next calendar month, UTC. */
-  resetsAt: string;
-  /** The start of this one. */
-  since: string;
-  /** Where it was read from, to link. */
-  url?: string;
-}
-
-/**
  * What one agent run spent, as the snapshot's `runs` list carries it: the
  * broker's per-run usage record (praxis-run-usage/v2: the repository and
  * run id from the job's OIDC token, requests and tokens) with the pool
@@ -213,7 +167,6 @@ export interface Usage {
   commentUrl?: string;
   /** Every pool the snapshot has an entry for, by name. */
   pools?: Record<string, UsagePool>;
-  mistral?: MistralUsage;
   /** The runs the snapshot attributes spend to; undefined when it carries no `runs` list at all. */
   runs?: RunUsage[];
 }
@@ -270,50 +223,6 @@ function parsePool(raw: unknown): UsagePool | undefined {
   const minutes = count(raw.window_minutes, 366 * 24 * 60);
   if (usedPercent !== undefined && allowedPercent !== undefined && resetsAt && observedAt) pool.reading = { usedPercent, allowedPercent, resetsAt, observedAt, windowMinutes: minutes && minutes >= 1 ? minutes : WEEK_MINUTES };
   return pool;
-}
-
-/**
- * The allowance: limit_usd and resets_at, with spent_usd (Mistral's own
- * figure, preferred) or, failing that, this period's tokens per model
- * ({model, input_tokens, output_tokens}) and prices per million tokens
- * ({model: {input, output}}) to estimate it from. Undefined, and the
- * counters shown instead, when it is malformed or can't give a spend.
- */
-export function parseAllowance(raw: unknown): MistralAllowance | undefined {
-  if (!isObject(raw)) return undefined;
-  const limitUsd = count(raw.limit_usd, MAX_USD);
-  const resetsAt = time(raw.resets_at);
-  if (!limitUsd || !resetsAt) return undefined;
-  const spent = count(raw.spent_usd, MAX_USD);
-  if (spent !== undefined) return { limitUsd, resetsAt, spentUsd: spent, estimated: false, unpriced: [], lowerBound: false };
-  if (!Array.isArray(raw.models) || !isObject(raw.prices)) return undefined;
-  const prices = raw.prices;
-  let spentUsd = 0;
-  let priced = 0;
-  const unpriced: string[] = [];
-  let dropped = Math.max(0, raw.models.length - MAX_MODELS);
-  for (const m of raw.models.slice(0, MAX_MODELS)) {
-    const model = isObject(m) ? str(m.model, MODEL_RE) : undefined;
-    const input = isObject(m) ? count(m.input_tokens, MAX_TOKENS) : undefined;
-    const output = isObject(m) ? count(m.output_tokens, MAX_TOKENS) : undefined;
-    if (!model || input === undefined || output === undefined) {
-      dropped++;
-      continue;
-    }
-    // Own keys only: a model named "constructor" must not find a price on Object's prototype.
-    const price = Object.hasOwn(prices, model) ? prices[model] : undefined;
-    const inUsd = isObject(price) ? count(price.input, MAX_USD) : undefined;
-    const outUsd = isObject(price) ? count(price.output, MAX_USD) : undefined;
-    if (inUsd === undefined || outUsd === undefined) {
-      if (input + output > 0) unpriced.push(model);
-      continue;
-    }
-    spentUsd += (input * inUsd + output * outUsd) / 1e6;
-    priced++;
-  }
-  // Tokens with nothing priced is no estimate at all, not a spend of $0; no tokens yet this month is $0.
-  if (!priced && (unpriced.length || dropped)) return undefined;
-  return { limitUsd, resetsAt, spentUsd, estimated: true, unpriced, lowerBound: unpriced.length > 0 || dropped > 0 };
 }
 
 /** Whether any "/"-separated part of a path is only dots. */
@@ -389,16 +298,11 @@ export function spendByRun(runs: readonly RunUsage[], now: number): Spend {
   return { runs: day, byKind: totals(day, (r) => r.kind ?? UNKNOWN_KIND), byRepository: totals(day, (r) => r.repository) };
 }
 
-function parseMistral(raw: unknown): MistralUsage | undefined {
-  if (!isObject(raw)) return undefined;
-  const requests = count(raw.requests, MAX_TOKENS);
-  const tokens = count(raw.tokens, MAX_TOKENS);
-  if (requests === undefined || tokens === undefined) return undefined;
-  const allowance = parseAllowance(raw.allowance);
-  return allowance ? { requests, tokens, allowance } : { requests, tokens };
-}
-
-/** The usage in a comment's body, or undefined if it isn't one. Malformed windows and workers are left out. */
+/**
+ * The usage in a comment's body, or undefined if it isn't one. Malformed
+ * windows and workers are left out, and so is an older snapshot's
+ * `mistral` entry: that provider is no longer offered.
+ */
 export function parseUsage(body: string | null | undefined): Usage | undefined {
   const raw = fencedJson(body, USAGE_MARKER);
   if (raw?.schema !== SCHEMA) return undefined;
@@ -409,9 +313,7 @@ export function parseUsage(body: string | null | undefined): Usage | undefined {
   }
   const updatedAt = time(raw.updated_at);
   const observedAt = time(raw.observed_at);
-  const mistral = parseMistral(raw.mistral);
   const windows = (Array.isArray(raw.windows) ? raw.windows.slice(0, MAX_WINDOWS) : []).flatMap((w) => parseWindow(w) ?? []);
-  if (!Object.keys(pools).length && !mistral && !updatedAt && !observedAt) return undefined;
   const workers = (Array.isArray(raw.workers) ? raw.workers.slice(0, MAX_WORKERS) : []).flatMap((w) => {
     const name = isObject(w) ? str(w.name, NAME_RE) : undefined;
     const tokens = isObject(w) ? parseTokens(w.tokens) : undefined;
@@ -421,7 +323,6 @@ export function parseUsage(body: string | null | undefined): Usage | undefined {
   const usage: Usage = { updatedAt: updatedAt ?? "", windows, workers };
   // Empty pools are intentional after a restart/reset, not a legacy window publication.
   if (Object.keys(pools).length || !windows.length) usage.pools = pools;
-  if (mistral) usage.mistral = mistral;
   if (observedAt) usage.observedAt = observedAt;
   const coordinatorTokens = parseTokens(raw.coordinator_tokens);
   if (coordinatorTokens) usage.coordinatorTokens = coordinatorTokens;
@@ -437,6 +338,8 @@ export function parseUsage(body: string | null | undefined): Usage | undefined {
       return [run];
     });
   }
+  // Past runs keep a snapshot without a usable pool or timestamp readable.
+  if (!Object.keys(pools).length && !updatedAt && !observedAt && !usage.runs?.length) return undefined;
   return usage;
 }
 
@@ -468,65 +371,12 @@ export function findUsage(comments: readonly RawComment[]): Usage | undefined {
 export const usagePath = `/repos/${USAGE_REPO}/issues/${USAGE_ISSUE}/comments?per_page=100`;
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const PATH_RE = /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.json$/;
-/** Pools files this tab's token can't read: not asked for again until a reload. */
-const unreadableBudgets = new Set<string>();
-/** A pools file is a few hundred bytes; past this it is not one. */
-const MAX_POOLS_BYTES = 64 * 1024;
-
-/**
- * The "mistral" pool's allowance in a pools file, as tracker's
- * .github/agentic-job/pools.json has it: {amount, currency: "USD",
- * period: "calendar-month"}. Anything else is not understood, so no budget.
- */
-export function parseBudget(text: string, now: number): MistralBudget | undefined {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-  const allowance = isObject(raw) && isObject(raw.mistral) ? raw.mistral.allowance : undefined;
-  if (!isObject(allowance) || allowance.currency !== "USD" || allowance.period !== "calendar-month") return undefined;
-  const limitUsd = count(allowance.amount, MAX_USD);
-  if (!limitUsd) return undefined;
-  const d = new Date(now);
-  return { limitUsd, since: new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString(), resetsAt: new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)).toISOString() };
-}
-
-/**
- * The allowance from the configured pools file: one more conditional
- * GET (a 304 costs no rate budget), made only for a snapshot with a
- * Mistral row and no allowance of its own, after the usage read rather
- * than beside it. A file that can't be read just leaves the counters.
- */
-async function loadBudget(gh: GitHub, now: number, target = USAGE_CONFIG.mistralAllowance): Promise<MistralBudget | undefined> {
-  // Both are spliced into a path the viewer's token is sent to: no "." or "..".
-  if (!target || !REPO_RE.test(target.repo) || !PATH_RE.test(target.path) || [...target.repo.split("/"), ...target.path.split("/")].some((part) => /^\.+$/.test(part))) return undefined;
-  const path = `/repos/${target.repo}/contents/${target.path}`;
-  // A 404 has no ETag to revalidate, so asking again would cost budget each refresh.
-  if (unreadableBudgets.has(path)) return undefined;
-  try {
-    const { data } = await gh.get<{ content?: string; encoding?: string; size?: number; html_url?: string }>(path);
-    if (data.encoding !== "base64" || typeof data.content !== "string" || (data.size ?? 0) > MAX_POOLS_BYTES) return undefined;
-    const budget = parseBudget(decodeBase64(data.content), now);
-    if (budget && typeof data.html_url === "string" && data.html_url.startsWith("https://github.com/")) budget.url = data.html_url;
-    return budget;
-  } catch (e) {
-    if (e instanceof GitHubError && (e.status === 403 || e.status === 404) && !(e instanceof RateLimited)) unreadableBudgets.add(path);
-    return undefined;
-  }
-}
 
 /** The published usage, read conditionally with the viewer's token; a repository it can't see (403 or 404) is "unreadable", not an error. */
-export async function loadUsage(gh: GitHub, now = Date.now(), budgetFrom = USAGE_CONFIG.mistralAllowance): Promise<UsageData> {
+export async function loadUsage(gh: GitHub): Promise<UsageData> {
   try {
     const res = await gh.get<RawComment[]>(usagePath);
     const usage = findUsage(Array.isArray(res.data) ? res.data : []);
-    if (usage?.mistral && !usage.mistral.allowance) {
-      const budget = await loadBudget(gh, now, budgetFrom);
-      if (budget) usage.mistral.budget = budget;
-    }
     return usage ? { state: "ok", usage } : { state: "none" };
   } catch (e) {
     // A 403 is also how GitHub says a rate limit ran out: that's a failed read, not a private repository.

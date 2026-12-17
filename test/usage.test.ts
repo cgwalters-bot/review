@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { GitHub } from "../src/github/api.ts";
 import type { RawComment } from "../src/github/heartbeat.ts";
-import { findUsage, loadUsage, MAX_RUNS, parseBudget, parseUsage, poolPace, spendByRun, tokenTotal, UNKNOWN_KIND, USAGE_CONFIG, USAGE_MARKER, usagePath } from "../src/github/usage.ts";
+import { findUsage, loadUsage, MAX_RUNS, parseUsage, poolPace, spendByRun, tokenTotal, UNKNOWN_KIND, USAGE_MARKER, usagePath } from "../src/github/usage.ts";
 import { fixture, scriptedFetch } from "./helpers.ts";
 
 // The fixture's second comment is what bin/bot-heartbeat publish
@@ -43,7 +43,7 @@ describe("findUsage", () => {
       // Older than limit_percent: no limit, not one worked out from burst and target.
       assert.deepEqual(u?.pools?.claude, { hold: false, burst: 3, reading: { usedPercent: 73, allowedPercent: 73.2, resetsAt: "2026-10-19T23:00:00.000Z", observedAt: "2026-10-18T14:40:00.000Z", windowMinutes: 10080 } });
       assert.deepEqual([u?.pools?.openai?.reading?.usedPercent, u?.pools?.openai?.hold], [1, false]);
-      assert.deepEqual(u?.mistral?.allowance, { limitUsd: 300, resetsAt: "2026-11-01T00:00:00Z", spentUsd: 41.25, estimated: false, unpriced: [], lowerBound: false });
+      assert.ok(u && !("mistral" in u), "an older snapshot's mistral entry is left out");
     }
   });
   it("prefers the comment's edit time to the JSON's updated_at, and the JSON's to none", () => {
@@ -65,17 +65,19 @@ describe("findUsage", () => {
 });
 
 describe("parseUsage", () => {
-  it("keeps null pools with counters or a valid snapshot timestamp", () => {
+  it("keeps null pools with a valid snapshot timestamp or run records", () => {
     const raw = fixture<Record<string, unknown>>("usage-null-pools.json");
     const parsed = parseUsage(body(raw));
     assert.deepEqual(parsed?.pools, {});
     assert.deepEqual(parsed?.windows, []);
-    assert.deepEqual(parsed?.mistral, { requests: 2500, tokens: 1234567 });
-    const empty = { ...raw, updated_at: undefined, observed_at: undefined, mistral: undefined };
-    for (const field of ["updated_at", "observed_at", "mistral"]) {
+    const empty = { ...raw, updated_at: undefined, observed_at: undefined };
+    for (const field of ["updated_at", "observed_at"]) {
       assert.ok(parseUsage(body({ ...empty, [field]: raw[field] })), field);
     }
-    for (const edit of [{}, { updated_at: "now", observed_at: "soon", mistral: { requests: -1, tokens: 2 } }, { schema: "other" }]) {
+    const { runs } = fixture<{ runs: unknown[] }>("usage-runs.json");
+    assert.equal(parseUsage(body({ ...empty, runs }))?.runs?.length, runs.length, "past runs stay readable");
+    // Mistral's counters alone no longer make a snapshot, nor does an empty runs list.
+    for (const edit of [{}, { updated_at: "now", observed_at: "soon" }, { schema: "other" }, { runs: [] }]) {
       assert.equal(parseUsage(body({ ...empty, ...edit })), undefined);
     }
   });
@@ -108,43 +110,13 @@ describe("parseUsage", () => {
     }
   });
 
-  it("reads Mistral's counters when well formed, and shows nothing otherwise", () => {
+  it("parses a snapshot that still has a mistral entry, and leaves the entry out", () => {
     const raw = fixture<{ mistral?: unknown }>("usage-pools.json");
-    assert.deepEqual(parseUsage(body(raw))?.mistral, { requests: 2500, tokens: 1234567 });
-    for (const bad of [undefined, null, "x", {}, { requests: 2 }, { requests: -1, tokens: 5 }, { requests: 2, tokens: "5" }]) {
-      assert.equal(parseUsage(body({ ...raw, mistral: bad }))?.mistral, undefined, JSON.stringify(bad));
+    for (const mistral of [raw.mistral, { requests: 1, tokens: 2, allowance: { limit_usd: 300, resets_at: "2026-11-01T00:00:00Z", spent_usd: 4 } }, "x", null]) {
+      const u = parseUsage(body({ ...raw, mistral }));
+      assert.equal(u?.pools?.claude?.reading?.usedPercent, 42, JSON.stringify(mistral));
+      assert.ok(u && !("mistral" in u), JSON.stringify(mistral));
     }
-  });
-
-  it("reads Mistral's allowance: its own spend first, else an estimate from tokens and prices", () => {
-    const raw = fixture<{ mistral: Record<string, unknown> }>("usage-pools.json");
-    const limit = { limit_usd: 300, resets_at: "2026-11-01T12:00:00Z" };
-    const models = [
-      { model: "mistral-large-latest", input_tokens: 1_000_000, output_tokens: 100_000 },
-      { model: "codestral-latest", input_tokens: 500_000, output_tokens: 0 },
-    ];
-    const prices = { "mistral-large-latest": { input: 2, output: 6 }, "codestral-latest": { input: 0.3, output: 0.9 } };
-    const allowance = (a: unknown) => parseUsage(body({ ...raw, mistral: { ...raw.mistral, allowance: a } }))?.mistral;
-    assert.deepEqual(allowance({ ...limit, spent_usd: 0.92, models, prices })?.allowance, { limitUsd: 300, resetsAt: limit.resets_at, spentUsd: 0.92, estimated: false, unpriced: [], lowerBound: false });
-    const est = allowance({ ...limit, models, prices })?.allowance;
-    assert.equal(est?.estimated, true);
-    assert.ok(Math.abs(est!.spentUsd - 2.75) < 1e-9, String(est?.spentUsd));
-    assert.deepEqual(est?.unpriced, []);
-    assert.equal(est?.lowerBound, false);
-    assert.deepEqual(allowance({ ...limit, models: [], prices })?.allowance?.spentUsd, 0, "a month with no tokens yet is $0, not no meter");
-    // A malformed entry beside priced ones is left out, and says so.
-    const bent = allowance({ ...limit, models: [...models, { model: "mistral/large", input_tokens: 5e7, output_tokens: 0 }], prices })?.allowance;
-    assert.deepEqual([bent?.unpriced, bent?.lowerBound], [[], true]);
-    // A model without a price leaves a lower bound; one named like an Object property finds no price there.
-    const partial = allowance({ ...limit, models: [...models, { model: "constructor", input_tokens: 5, output_tokens: 5 }], prices })?.allowance;
-    assert.deepEqual([partial?.unpriced, partial?.lowerBound], [["constructor"], true]);
-    assert.ok(Math.abs(partial!.spentUsd - 2.75) < 1e-9);
-    // No allowance, or one that can't give a spend, keeps the counters alone.
-    for (const bad of [undefined, {}, { ...limit, limit_usd: 0, spent_usd: 1 }, { ...limit, resets_at: "soon", spent_usd: 1 }, { ...limit, spent_usd: -1 }, { ...limit, spent_usd: "1" }, { ...limit, models }, { ...limit, models, prices: {} }, { ...limit, models: [{ model: "<b>", input_tokens: 1, output_tokens: 1 }], prices }]) {
-      assert.deepEqual(allowance(bad), { requests: 2500, tokens: 1234567 }, JSON.stringify(bad));
-    }
-    const capped = allowance({ ...limit, models: Array.from({ length: 40 }, (_, i) => ({ ...models[0], model: `m${i}` })), prices: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`m${i}`, prices["mistral-large-latest"]])) })?.allowance;
-    assert.deepEqual([capped?.spentUsd.toFixed(2), capped?.lowerBound], [(32 * 2.6).toFixed(2), true], "at most 32 models count, and the rest make it a lower bound");
   });
 
   // (edit, windows kept, whether the first has a percent, workers kept)
@@ -281,43 +253,5 @@ describe("poolPace", () => {
     const raw = fixture<{ pools: Record<string, Record<string, unknown>> }>("usage-pools.json");
     const minutes = (v: unknown) => parseUsage(body({ ...raw, pools: { claude: { ...raw.pools.claude, window_minutes: v } } }))?.pools?.claude?.reading?.windowMinutes;
     assert.deepEqual([minutes(300), minutes(undefined), minutes(0), minutes(-5), minutes("300"), minutes(1e9)], [300, 10080, 10080, 10080, 10080, 10080]);
-  });
-});
-
-describe("Mistral's allowance from the pools file", () => {
-  const pools = { claude: { budget: "3000" }, mistral: { budget: "1000", allowance: { amount: 300, currency: "USD", period: "calendar-month" } } };
-  const now = Date.parse("2026-10-16T12:00:00Z");
-  it("reads a USD calendar-month allowance, and nothing else", () => {
-    assert.deepEqual(parseBudget(JSON.stringify(pools), now), { limitUsd: 300, since: "2026-10-01T00:00:00.000Z", resetsAt: "2026-11-01T00:00:00.000Z" });
-    assert.equal(parseBudget(JSON.stringify(pools), Date.parse("2026-12-31T23:59:00Z"))?.resetsAt, "2027-01-01T00:00:00.000Z");
-    for (const allowance of [undefined, { amount: 300, currency: "EUR", period: "calendar-month" }, { amount: 300, currency: "USD", period: "rolling" }, { amount: -1, currency: "USD", period: "calendar-month" }, { amount: "300", currency: "USD", period: "calendar-month" }]) {
-      assert.equal(parseBudget(JSON.stringify({ mistral: { allowance } }), now), undefined, JSON.stringify(allowance));
-    }
-    assert.equal(parseBudget("not json", now), undefined);
-  });
-  it("reads it after the snapshot, one conditional GET, only for a Mistral row without an allowance of its own", async () => {
-    assert.deepEqual(USAGE_CONFIG.mistralAllowance, { repo: "cgwalters-forge/tracker", path: ".github/agentic-job/pools.json" });
-    const snapshot = (mistral: unknown) => [{ user: { login: "cgwalters-bot" }, body: body({ ...fixture<object>("usage-pools.json"), mistral }) }];
-    const run = async (mistral: unknown, target: { repo: string; path: string } | null = { repo: "example/tracker", path: ".github/agentic-job/pools.json" }) => {
-      const { fetchImpl, calls } = scriptedFetch((_m, url) => url.endsWith(usagePath) ? { body: snapshot(mistral) }
-        : url.endsWith("/repos/example/tracker/contents/.github/agentic-job/pools.json") ? { body: { encoding: "base64", size: 200, content: Buffer.from(JSON.stringify(pools)).toString("base64"), html_url: "https://github.com/example/tracker/blob/main/.github/agentic-job/pools.json" } } : undefined);
-      const data = await loadUsage(new GitHub(async () => "t", fetchImpl), now, target);
-      return { mistral: data.state === "ok" ? data.usage.mistral : undefined, paths: calls.map((c) => new URL(c.url).pathname) };
-    };
-    const read = await run({ requests: 1, tokens: 2 });
-    assert.deepEqual(read.paths, [new URL(usagePath, "https://x").pathname, "/repos/example/tracker/contents/.github/agentic-job/pools.json"]);
-    assert.equal(read.mistral?.budget?.limitUsd, 300);
-    assert.equal(read.mistral?.budget?.url, "https://github.com/example/tracker/blob/main/.github/agentic-job/pools.json");
-    assert.equal((await run({ requests: 1, tokens: 2, allowance: { limit_usd: 300, resets_at: "2026-11-01T00:00:00Z", spent_usd: 4 } })).paths.length, 1);
-    assert.equal((await run(undefined)).paths.length, 1);
-    assert.equal((await run({ requests: 1, tokens: 2 }, null)).paths.length, 1);
-    assert.equal((await run({ requests: 1, tokens: 2 }, { repo: "example/tracker", path: "../../x.json" })).paths.length, 1);
-    assert.equal((await run({ requests: 1, tokens: 2 }, { repo: "../..", path: "x.json" })).paths.length, 1);
-    const missing = await run({ requests: 1, tokens: 2 }, { repo: "example/other", path: "pools.json" });
-    assert.deepEqual(missing.mistral, { requests: 1, tokens: 2 }, "an unreadable pools file leaves the counters");
-    const { fetchImpl, calls } = scriptedFetch((_m, url) => url.endsWith(usagePath) ? { body: snapshot({ requests: 1, tokens: 2 }) } : { status: 404, body: { message: "Not Found" } });
-    const gh = new GitHub(async () => "t", fetchImpl);
-    for (let i = 0; i < 2; i++) assert.equal((await loadUsage(gh, now, { repo: "example/private", path: "pools.json" })).state, "ok");
-    assert.equal(calls.filter((c) => c.url.includes("/contents/")).length, 1, "a 404 is not asked for again");
   });
 });

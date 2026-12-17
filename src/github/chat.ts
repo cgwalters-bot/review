@@ -71,7 +71,8 @@ const TRANSCRIPT_NODES = 1000;
 const FRAME_CHARS = 512 * 1024;
 const REPLAY_CHARS = 128 * 1024;
 const REPLAY_UPDATES = 250;
-const UNNAMED_DISPATCH = "GitHub didn't return a run ID for the dispatch, so it may have started a chat. Check for a published chat, or open the workflow's runs before trying again.";
+/** A dispatch no run ID is followed for: GitHub didn't name one, or a named run was left unread. */
+const UNNAMED_DISPATCH = "The last dispatch may still start a chat. Check for a published chat, or open the workflow's runs before trying again.";
 
 export interface SessionRun {
   source: ChatSource;
@@ -550,8 +551,8 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
      * for long is still checked, attached and ended by its ID.
      */
     let dispatched: { at: number; source: ChatSource; id: number; published?: boolean } | undefined;
-    /** The source of a dispatch GitHub didn't name: Start asks before another until the operator agrees. */
-    let unconfirmed: ChatSource | undefined;
+    /** The source and time of a dispatch GitHub didn't name, or whose named run was left unread: Start asks before another until the operator agrees. */
+    let unconfirmed: { source: ChatSource; at: number } | undefined;
     /** Runs whose session this tab ended or saw end: never attach to them again. */
     const finished = new Set<string>();
     /** Replay state belongs to a single run attempt and ACP session. */
@@ -624,7 +625,9 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       }
       const legacy = !!client?.sessionId && !client.canResume;
       disconnect.textContent = sessions || legacy ? "Disconnect" : "Leave";
-      disconnect.hidden = sessions ? state !== "connected" : working || !armed || state !== "waiting" && state !== "connected";
+      // A run named at dispatch but never read: Leave stops following it.
+      const unread = !armed && !run && !!dispatched;
+      disconnect.hidden = sessions ? state !== "connected" : working || !unread && (!armed || state !== "waiting" && state !== "connected");
       disconnect.disabled = closing === "end";
       send.disabled = state !== "connected" || busy || closing === "end";
       cancel.disabled = !client?.sessionId || !(busy || refused || awaitingTurn) || closing === "end";
@@ -633,8 +636,12 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       answer.hidden = !item?.answer;
       answer.disabled = !answering || answerBusy || answered;
       if (run) { runLink.href = run.url; runLink.textContent = `Run ${run.id}${run.title ? `: ${run.title}` : ""}`; runLink.hidden = false; }
-      else if (unconfirmed) {
-        runLink.href = `https://github.com/${unconfirmed.repo}/actions/workflows/${unconfirmed.workflow}`;
+      else if (dispatched) {
+        runLink.href = `https://github.com/${dispatched.source.repo}/actions/runs/${dispatched.id}`;
+        runLink.textContent = `Run ${dispatched.id}`;
+        runLink.hidden = false;
+      } else if (unconfirmed) {
+        runLink.href = `https://github.com/${unconfirmed.source.repo}/actions/workflows/${unconfirmed.source.workflow}`;
         runLink.textContent = "Open supervisor workflow runs";
         runLink.hidden = false;
       } else runLink.hidden = true;
@@ -1085,7 +1092,7 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
         else {
           // The unconfirmed dispatch may yet publish its chat; only a person
           // who checked its runs should start another beside it.
-          if (unconfirmed && !confirm("GitHub didn't say whether the last dispatch started a chat, and it may not be listed yet. Start another session anyway?")) {
+          if (unconfirmed && !confirm("The last dispatch may still start a chat that isn't listed yet. Start another session anyway?")) {
             armed = false;
             go("none", "Not started. Check for a published chat, or open the workflow's runs before trying again.");
             return;
@@ -1100,9 +1107,9 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
             // none either. Don't guess from other dispatches: offer any chat
             // published meanwhile for the operator to attach.
             armed = false;
-            unconfirmed = src;
+            unconfirmed = { source: src, at };
             delay = t.pollMs;
-            go("none", `${UNNAMED_DISPATCH} Looking for a published chat…`);
+            go("none", `GitHub didn't return a run ID for the dispatch. ${UNNAMED_DISPATCH} Looking for a published chat…`);
             schedule(() => void watch(gen, at), delay);
             return;
           }
@@ -1180,6 +1187,14 @@ export function chatPanel(gh: GitHub, options: ChatOptions = {}): ChatPanel | un
       else if (!sessions && armed && state === "waiting") {
         ++generation; clearTimeout(timer); armed = false; tries = 0; dispatched = undefined;
         go("waiting", "Stopped connecting. Attach to retry.");
+      }
+      else if (!sessions && !armed && !run && dispatched) {
+        // Only this tab lets go: the run isn't cancelled, and nothing is
+        // dispatched. It may yet become a chat, so Start still asks first.
+        const { id, source: src, at } = dispatched;
+        ++generation; clearTimeout(timer); dispatched = undefined;
+        unconfirmed = { source: src, at };
+        go("none", `Stopped following run ${id}; it was not cancelled. Check looks for a published chat.`);
       }
     };
     answer.onclick = async () => {
