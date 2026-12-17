@@ -1269,6 +1269,7 @@ dependencies = [
  "futures-util",
  "httpdate",
  "humantime",
+ "libc",
  "regex",
  "reqwest",
  "rustix",

@@ -53,7 +53,7 @@ if (hosted) {
   const html = await readFile(`${OUT_DIR}/index.html`, "utf8");
   await writeFile(`${OUT_DIR}/index.html`, html
     .replace("connect-src https://api.github.com", "connect-src 'self' https://api.github.com")
-    .replace('</head>', '<script type="module" src="personal-infra.js"></script>\n</head>'));
+    .replace('</head>', '<script type="module" src="personal-infra.js"></script>\n<meta name="local-session" content="enabled">\n</head>'));
 }
 if (serviceDecisions) {
   const html = await readFile(`${OUT_DIR}/index.html`, "utf8");

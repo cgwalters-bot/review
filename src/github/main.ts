@@ -9,7 +9,7 @@ import { focusView } from "./focus.ts";
 import { readSource, type Sources } from "./freshness.ts";
 import { createRenderer } from "../markdown.ts";
 import { GitHub, GitHubError } from "./api.ts";
-import { missingScopes, type Persistence, savedToken, type TokenSource, useToken } from "./auth.ts";
+import { LOCAL_LINK_RE, localFetch, localSession, missingScopes, type Persistence, savedToken, type TokenSource, useToken } from "./auth.ts";
 import { itemAction, reviewAskFor, reviewComment, type RunRef } from "./asks.ts";
 import type { IssueRef, Item } from "./board.ts";
 import { findRouteItem, loadRouteItem } from "./itemroute.ts";
@@ -42,7 +42,7 @@ import {
   stillReviewed,
   writingElsewhere,
 } from "./advance.ts";
-import { type CacheSession, forgetCache, openCache } from "./cache.ts";
+import { type CacheSession, forgetCache, openCache, ResponseCache } from "./cache.ts";
 import { fileCapture, loadCaptureEpics, loadCaptureLabels, loadLinkTitle } from "./capture.ts";
 import { type CaptureBar, captureBar, forgetDraft } from "./captureview.ts";
 import { answerShownEntry, DECISIONS_CONFIG, DOCUMENT_KEPT, DocumentChanged, type DocumentEntry, documentPath, type Mark, parseDocument, sendDocumentEdit } from "./decisiondocument.ts";
@@ -125,6 +125,8 @@ const serviceMode = document.querySelector('meta[name="service-decisions"]')?.ge
 const serviceRunsMode = document.querySelector('meta[name="service-runs"]')?.getAttribute("content") === "enabled";
 const serviceBoardMode = document.querySelector('meta[name="service-board"]')?.getAttribute("content") === "enabled";
 const serviceStream = serviceMode || serviceRunsMode || serviceBoardMode;
+// The hosted build, which a local control-app serves, may proxy GitHub with its own token.
+const localMode = document.querySelector('meta[name="local-session"]')?.getAttribute("content") === "enabled";
 
 interface State {
   service?: ServiceDecision;
@@ -1820,7 +1822,7 @@ function installTheme(): void {
 }
 
 /** Which token problem to explain on the sign-in page. */
-type SignInReason = "none" | "rejected";
+type SignInReason = "none" | "rejected" | "ended";
 
 /**
  * GitHub rejected the token, at load or any time later (revoked or
@@ -1843,13 +1845,21 @@ function rejected(state: State): Promise<void> {
     state.poller.close();
     clearInterval(state.metaTicker);
     state.pane?.dispose();
-    state.rejecting = Promise.allSettled([forgetCache(state.session, () => deleteCacheDatabase()), state.source.signOut()]).then(() => showSignIn("rejected"));
+    state.rejecting = Promise.allSettled([forgetSession(state.session, state.source), state.source.signOut()]).then(() => showSignIn(state.source.local ? "ended" : "rejected"));
   }
   return state.rejecting;
 }
 
+/** Forget a sign-in's cached responses; a local session's live only in memory, so a remembered token's database stays. */
+function forgetSession(session: CacheSession, source: TokenSource): Promise<void> {
+  return forgetCache(session, source.local ? async () => {} : () => deleteCacheDatabase());
+}
+
 async function start(source: TokenSource, serviceOnly = false): Promise<void> {
-  const session = await openCache(await source.get(), source.persistence === "local", () => IdbStore.open(), () => deleteCacheDatabase());
+  // A local session never opens or deletes the remembered token's database.
+  const session: CacheSession = source.local
+    ? { cache: new ResponseCache() }
+    : await openCache(await source.get(), source.persistence === "local", () => IdbStore.open(), () => deleteCacheDatabase());
   // The view the page opens in, so the navigation marks it while loading.
   const opened = route();
   const state: State = {
@@ -1859,7 +1869,7 @@ async function start(source: TokenSource, serviceOnly = false): Promise<void> {
     view: (opened.route === "home" && opened.view) || DEFAULT_VIEW,
     poller: newPoller(() => state),
     tickedAt: Date.now(),
-    gh: new GitHub(() => source.get(), undefined, session.cache),
+    gh: new GitHub(() => source.get(), source.local ? localFetch() : undefined, session.cache),
     source,
     session,
     closed: false,
@@ -1931,6 +1941,11 @@ async function start(source: TokenSource, serviceOnly = false): Promise<void> {
   writes.textContent = "Read-only · Enable writes";
   writes.onclick = () => {
     if (state.closed) return;
+    // The local control-app only reads for the page (service/src/local.rs).
+    if (source.local) {
+      setNotice("The local control-app only reads for this page. To write, sign out and paste a token.");
+      return;
+    }
     if (state.gh.readOnly && !window.confirm("Enable GitHub writes for this page session? Actions use this token's permissions and still require their own checks. Reloading returns to read-only.")) return;
     state.gh.readOnly = !state.gh.readOnly;
     writes.textContent = state.gh.readOnly ? "Read-only · Enable writes" : "Writes enabled · Make read-only";
@@ -1948,14 +1963,22 @@ async function start(source: TokenSource, serviceOnly = false): Promise<void> {
   const exportLink = document.getElementById("state-link");
   if (exportLink) exportLink.hidden = false;
   if (state.login === OPERATOR) showCapture(state);
-  byId("signout").onclick = () => {
-    state.closed = true;
-    state.stopService?.();
-    state.chat?.dispose();
-    state.poller.close();
-    clearInterval(state.metaTicker);
-    forgetDraft(captureStore());
-    void Promise.allSettled([forgetCache(session, () => deleteCacheDatabase()), source.signOut()]).then(() => window.location.reload());
+  const signOut = byId("signout") as HTMLButtonElement;
+  signOut.onclick = () => {
+    signOut.disabled = true;
+    void source.signOut().then(async () => {
+      state.closed = true;
+      state.stopService?.();
+      state.chat?.dispose();
+      state.poller.close();
+      clearInterval(state.metaTicker);
+      forgetDraft(captureStore());
+      await Promise.allSettled([forgetSession(session, source)]);
+      window.location.reload();
+    }, (e: unknown) => {
+      signOut.disabled = false;
+      setNotice(`Couldn't sign out: ${message(e)} Try again.`);
+    });
   };
   window.addEventListener("hashchange", () => {
     const from = state.hash;
@@ -2112,7 +2135,9 @@ function signInView(reason: SignInReason): HTMLElement {
     h("h2", {}, "Sign in with a token"),
     reason === "rejected"
       ? h("p", { class: "warn" }, "GitHub rejected the saved token: it has expired or was revoked. Paste a new one.")
-      : null,
+      : reason === "ended"
+        ? h("p", { class: "warn" }, "The local control-app ended this page's session, or GitHub rejected its token. Open the link it printed when it started, or paste a token.")
+        : null,
     h(
       "p",
       {},
@@ -2212,10 +2237,29 @@ async function main(): Promise<void> {
     setNotice("This page refuses to run inside a frame. Open it directly.");
     return;
   }
-  const saved = savedToken();
+  const hash = window.location.hash;
+  // Don't leave the secret in the address bar or history.
+  if (LOCAL_LINK_RE.test(hash)) window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  if (localMode) {
+    // A new link opened in a tab that already shows the app changes only
+    // the fragment: load again, which checks it.
+    window.addEventListener("hashchange", () => {
+      if (LOCAL_LINK_RE.test(window.location.hash)) window.location.reload();
+    });
+  }
+  // Checked before any cache is opened or deleted; a refused link leaves a saved token as it was.
+  let showedCode = false;
+  const local = localMode ? await localSession(hash, undefined, undefined, (code) => {
+    showedCode = true;
+    setNotice(`To sign in, type code ${code} in the terminal where control-app runs, then press Enter.`);
+  }) : undefined;
+  if (showedCode) setNotice(undefined);
+  // A link's session, opened now or earlier in this browser, wins over a pasted token.
+  const saved = typeof local === "object" ? local : savedToken();
   if (saved) await start(saved);
   else if (serviceStream) await start({ get: async () => "", signOut: async () => {}, persistence: "session" }, true);
-  else showSignIn("none");
+  else showSignIn(local === "refused" ? "ended" : "none");
+  if (typeof local === "string" && local !== "refused") setNotice(local);
 }
 
 main().catch((e: unknown) => {

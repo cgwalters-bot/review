@@ -7,13 +7,14 @@ mod board;
 mod forgejo;
 mod github;
 mod kubernetes;
+mod local;
 mod server;
 mod state;
 mod token;
 mod version;
 
-use std::io::Write;
-use std::net::SocketAddr;
+use std::io::{IsTerminal, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -52,7 +53,13 @@ The GitHub token, which needs only read access, comes from one of:
                             token in PATH (audience octo-sts.dev) for an
                             installation token, under trust policy NAME
   (none of these)           $GH_TOKEN, then $GITHUB_TOKEN, then
-                            `gh auth token`, for local and container runs
+                            `gh auth token`, for local and container runs;
+                            without --allow-host, on loopback (or the
+                            wildcard address with $CONTROL_APP_CONTAINER=1,
+                            which the image sets), and with the service in
+                            the foreground of a terminal, a link printed at
+                            start lets the page read with it after you type
+                            the page's code into that terminal
 
 A Forgejo section, off unless --forgejo-url is given, reads with GETs:
 
@@ -78,6 +85,10 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 const DEFAULT_STATIC: &str = "dist";
 
 const TOKEN_FILE_ENV: &str = "GITHUB_TOKEN_FILE";
+
+/// Set to 1 by the image (service/Containerfile): the wildcard address is
+/// then the container's own, which only published ports reach.
+const CONTAINER_ENV: &str = "CONTROL_APP_CONTAINER";
 
 /// Each refresh makes three searches, and search allows 30 a minute.
 const INTERVAL_SECS: std::ops::RangeInclusive<u64> = 30..=3600;
@@ -263,6 +274,64 @@ fn token_source(
     })
 }
 
+/// Whether the page opened through the start link may read with the token
+/// (local.rs): only the operator's own, from the environment or `gh`, on a
+/// run no proxy shares, listening on loopback or, in a `container`, on the
+/// wildcard address, with a terminal to print the link and confirm each
+/// sign-in. On a host, the wildcard address takes connections from the
+/// network, so it gets no link.
+fn lends_token(
+    args: &Args,
+    container: bool,
+    stdin_foreground: bool,
+    stdout_terminal: bool,
+) -> bool {
+    let ip = args.listen.ip();
+    args.token == TokenConfig::Gh
+        && args.allowed_hosts.is_empty()
+        && (ip.is_loopback() || (container && ip.is_unspecified()))
+        && stdin_foreground
+        && stdout_terminal
+}
+
+/// Whether $CONTROL_APP_CONTAINER says this runs in the image.
+fn in_container(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// The GitHub API the token goes to.
+#[cfg(not(feature = "fixture-api"))]
+fn github_api() -> Result<String> {
+    Ok(github::API_ROOT.to_owned())
+}
+
+/// The GitHub API the token goes to: in a build for the image check, a
+/// stand-in on this machine's loopback at $CONTROL_APP_FIXTURE_API_PORT,
+/// reached without a proxy (github::http_builder).
+#[cfg(feature = "fixture-api")]
+fn github_api() -> Result<String> {
+    const PORT_ENV: &str = "CONTROL_APP_FIXTURE_API_PORT";
+    let port = std::env::var(PORT_ENV).with_context(|| format!("reading ${PORT_ENV}"))?;
+    let port: u16 = port
+        .parse()
+        .with_context(|| format!("${PORT_ENV} {port:?} is not a port"))?;
+    Ok(format!(
+        "http://{}",
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    ))
+}
+
+/// The page's address for a server bound to `listen`: loopback for an
+/// unspecified address, which is what a browser on this machine reaches.
+fn page_base(listen: SocketAddr) -> String {
+    let ip = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("http://{}", SocketAddr::new(ip, listen.port()))
+}
+
 fn now() -> String {
     humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
 }
@@ -392,13 +461,29 @@ async fn periodic<F: Future<Output = ()>>(interval: Duration, mut refresh: impl 
 }
 
 /// SIGTERM, as Kubernetes sends, or ^C.
-async fn terminated() -> Result<()> {
+/// The end of the service: SIGTERM, ^C or, with `quit`, ^\. The handlers
+/// are in place once this returns, before it is awaited, so the default
+/// actions, which would leave the terminal without echo, are gone by then.
+fn terminated(quit: bool) -> Result<impl Future<Output = ()>> {
     let mut term = signal(SignalKind::terminate()).context("handling SIGTERM")?;
-    tokio::select! {
-        _ = term.recv() => {}
-        r = tokio::signal::ctrl_c() => r.context("handling ^C")?,
-    }
-    Ok(())
+    let mut interrupt = signal(SignalKind::interrupt()).context("handling ^C")?;
+    let mut quit = quit
+        .then(|| signal(SignalKind::quit()))
+        .transpose()
+        .context("handling ^\\")?;
+    Ok(async move {
+        let quit = async {
+            match &mut quit {
+                Some(quit) => quit.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = quit => {}
+        }
+    })
 }
 
 #[tokio::main]
@@ -409,6 +494,12 @@ async fn main() -> Result<()> {
         print!("{USAGE}");
         return Ok(());
     };
+    let lend = lends_token(
+        &args,
+        in_container(std::env::var_os(CONTAINER_ENV)),
+        local::stdin_in_foreground(),
+        std::io::stdout().is_terminal(),
+    );
     let acp = match args.acp_config {
         Some(path) => Some(acp::Bridge::load(&path).await?),
         None => None,
@@ -424,16 +515,25 @@ async fn main() -> Result<()> {
     };
     if args.board_once {
         let reader = board.context("--board-once requires board configuration")?;
+        let interrupted = terminated(false)?;
         let state = tokio::select! {
             state = preview_once(&reader, now) => state,
-            result = terminated() => {
-                result?;
-                bail!("board preview interrupted");
-            }
+            () = interrupted => bail!("board preview interrupted"),
         };
         return write_preview(&state, std::io::stdout().lock());
     }
-    let client = Client::new(token, github::API_ROOT)?;
+    // Before the terminal's echo first changes, so no signal's default
+    // action ends the service with it off; Confirmation::terminal handles ^Z.
+    let shutdown = terminated(lend)?;
+    let confirmation = lend.then(local::Confirmation::terminal).transpose()?;
+    // However this returns, end sign-ins and turn the terminal's echo back on.
+    let _closing = confirmation.clone().map(local::Closing);
+    let api = github_api()?;
+    let local = confirmation
+        .as_ref()
+        .map(|confirm| local::Session::new(token.clone(), &api, confirm.clone()).map(Arc::new))
+        .transpose()?;
+    let client = Client::new(token, &api)?;
     let forgejo = match args.forgejo {
         Some(config) => {
             let token = TokenSource::File(config.token_file.clone());
@@ -482,18 +582,28 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("listening on {}", args.listen))?;
-    let shutdown = terminated();
-    println!("control-app: serving http://{}", args.listen);
+    match &local {
+        Some(session) => {
+            let bound = listener.local_addr().context("reading the bound address")?;
+            println!("control-app: open {}", session.link(&page_base(bound)));
+            println!(
+                "control-app: then type the code the page shows here and press Enter; while control-app runs in the foreground, this terminal doesn't echo"
+            );
+        }
+        None => println!("control-app: serving http://{}", args.listen),
+    }
+    let closing = confirmation.clone();
     axum::serve(
         listener,
-        server::router_with_acp(rx, Some(args.static_dir), args.allowed_hosts, acp),
+        server::router_with_acp(rx, Some(args.static_dir), args.allowed_hosts, acp, local),
     )
     .with_graceful_shutdown(async move {
-        if let Err(e) = shutdown.await {
-            println!("control-app: {e:#}");
-            std::future::pending::<()>().await;
-        }
+        shutdown.await;
         println!("control-app: shutting down");
+        // Ends waiting sign-ins and turns the terminal's echo back on.
+        if let Some(confirmation) = closing {
+            confirmation.close();
+        }
         // Dropping the state's sender ends the event streams, which would
         // otherwise hold the graceful shutdown open.
         refresher.abort();
@@ -557,6 +667,75 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<Args>> {
         parse_env(args, None)
+    }
+
+    #[test]
+    fn only_a_local_unshared_token_is_lent() {
+        let parsed = |args: &[&str]| lends_token(&parse(args).unwrap().unwrap(), false, true, true);
+        let loopback = ["--listen", "127.0.0.1:8080"];
+        assert!(parsed(&loopback));
+        assert!(parsed(&["--listen", "[::1]:8080"]));
+        // On a host, the wildcard address is reachable from the network.
+        for wildcard in ["0.0.0.0:8080", "[::]:8080"] {
+            assert!(!parsed(&["--listen", wildcard]));
+            let args = parse(&["--listen", wildcard]).unwrap().unwrap();
+            assert!(lends_token(&args, true, true, true));
+        }
+        // So is the default.
+        assert!(!parsed(&[]));
+        assert!(!parsed(&["--listen", "192.0.2.7:8080"]));
+        assert!(!parsed(&["--listen", "[2001:db8::7]:8080"]));
+        for container in [false, true] {
+            let args = parse(&["--listen", "192.0.2.7:8080"]).unwrap().unwrap();
+            assert!(!lends_token(&args, container, true, true));
+        }
+        for (stdin, stdout) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                lends_token(&parse(&loopback).unwrap().unwrap(), false, stdin, stdout),
+                stdin && stdout
+            );
+        }
+        let parsed = |args: &[&str]| {
+            let args = [&loopback[..], args].concat();
+            lends_token(&parse(&args).unwrap().unwrap(), true, true, true)
+        };
+        assert!(!parsed(&["--allow-host", "review.example.ts.net"]));
+        assert!(!parsed(&["--github-token-file", "/run/secrets/token"]));
+        assert!(!parsed(&[
+            "--octo-sts-scope",
+            "o",
+            "--octo-sts-identity",
+            "i",
+            "--octo-sts-token-file",
+            "/run/sa",
+        ]));
+        let from_env = parse_env(&loopback, Some("/run/secrets/token"))
+            .unwrap()
+            .unwrap();
+        assert!(!lends_token(&from_env, true, true, true));
+    }
+
+    #[test]
+    fn only_one_marks_a_container() {
+        for (value, container) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("1"), true),
+        ] {
+            assert_eq!(in_container(value.map(Into::into)), container, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn page_base_is_reachable_from_this_machine() {
+        for (listen, want) in [
+            ("0.0.0.0:8080", "http://127.0.0.1:8080"),
+            ("[::]:9000", "http://[::1]:9000"),
+            ("127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ] {
+            assert_eq!(page_base(listen.parse().unwrap()), want);
+        }
     }
 
     #[test]

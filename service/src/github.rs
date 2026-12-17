@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::token::TokenSource;
 
+#[cfg_attr(feature = "fixture-api", allow(dead_code))]
 pub const API_ROOT: &str = "https://api.github.com";
 
 /// Give up on a request GitHub hasn't answered in this long, as the app does.
@@ -27,6 +28,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const SHORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 const API_VERSION: &str = "2022-11-28";
+
+/// The HTTP client the GitHub token is sent with. The image check's build
+/// sends it only to its loopback stand-in, which no proxy may see.
+pub fn http_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(feature = "fixture-api")]
+    let builder = builder.no_proxy();
+    builder
+}
 
 // Page counts alone do not bound memory: even one upstream item or error
 // response can be arbitrarily large. Bound bytes before parsing or caching.
@@ -103,7 +113,7 @@ impl Client {
             Api::GitHub => REQUEST_TIMEOUT,
             Api::Forgejo | Api::Kubernetes => SHORT_REQUEST_TIMEOUT,
         };
-        let mut http = reqwest::Client::builder().timeout(timeout);
+        let mut http = http_builder().timeout(timeout);
         if let Some(ca) = ca {
             let certs = reqwest::Certificate::from_pem_bundle(ca).context("reading the CA")?;
             ensure!(!certs.is_empty(), "the CA has no certificate");

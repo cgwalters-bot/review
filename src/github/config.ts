@@ -188,6 +188,9 @@ export const CAPTURE_DRAFT_KEY = "review.capture.draft";
 /** Storage key for the pasted token (sessionStorage, or localStorage if remembered). */
 export const TOKEN_KEY = "review.token";
 
+/** localStorage key for a local service's session secret, never a GitHub token (auth.ts localSession). */
+export const LOCAL_SESSION_KEY = "review.local-session";
+
 /**
  * What a classic token needs for reads, by scope; each entry is met by any one of
  * its scopes. Shown on the sign-in page, and checked against the

@@ -16,7 +16,7 @@
 // [live-]report-<project>.md, the page's status phrases and problem counts
 // (test/e2e/live-report.ts), which .github/workflows/live.yml posts for agents.
 
-import { expect, type Page, test } from "@playwright/test";
+import { type Dialog, expect, type Page, test } from "@playwright/test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { relative } from "node:path";
 import { CHAT_CONFIG } from "../../src/github/chatconfig.ts";
@@ -68,6 +68,194 @@ test("configured chat attaches to an existing conversation and ends without retr
   expect(clients).toBe(1);
   await screenshot(page, "configured-chat-ended");
   expect(problems).toEqual([]);
+});
+
+test("a local control-app's start link signs in without a token, and a refused one changes nothing", async ({ page }) => {
+  test.skip(!!LIVE_TOKEN, "fixture only");
+  const first = "0123456789abcdef".repeat(4);
+  const second = "fedcba9876543210".repeat(4);
+  const third = "0f1e2d3c4b5a6978".repeat(4);
+  const stale = "00112233aabbccdd".repeat(4);
+  // The first session secret for each link in this fixture.
+  const bought = (link: string) => link.slice(1) + link[0];
+  const local = { link: first, held: new Set<string>(), checked: [] as string[], authorizations: new Set<string | undefined>(), revoked: [] as string[], issued: 0 };
+  const restart = (link: string) => Object.assign(local, { link, held: new Set<string>(), issued: 0 });
+  let enter!: () => void;
+  const firstConfirmation = new Promise<void>((resolve) => { enter = resolve; });
+  // The sign-ins the terminal would confirm: each ticket's link, in order.
+  const waiting = new Map<string, string>();
+  const tickets: string[] = [];
+  const promptedCodes: string[] = [];
+  // Writes that reached the proxy, which refuses them.
+  const writes: string[] = [];
+  const open = async (p: Page) => {
+    const problems = await serve(p);
+    // What a local control-app serves: the hosted build's marker and connect-src.
+    await p.route("**/", async (route) => {
+      const response = await route.fetch();
+      const html = (await response.text())
+        .replace("connect-src https://api.github.com", "connect-src 'self' https://api.github.com")
+        .replace("</head>", '<meta name="local-session" content="enabled"></head>');
+      await route.fulfill({ response, body: html });
+    });
+    await p.route("**/api/session", async (route) => {
+      const secret = route.request().headers().authorization?.replace("Bearer ", "") ?? "";
+      local.checked.push(secret);
+      const headers = { "x-control-app-session": "1" };
+      if (route.request().method() === "DELETE") {
+        if (!local.held.delete(secret)) return route.fulfill({ status: 401, headers });
+        local.revoked.push(secret);
+        return route.fulfill({ status: 204, headers });
+      }
+      if (local.held.has(secret)) return route.fulfill({ status: 204, headers });
+      if (secret !== local.link) return route.fulfill({ status: 401, headers });
+      const ticket = route.request().headers()["x-control-app-sign-in"];
+      if (ticket === undefined) {
+        const code = (promptedCodes.length + 1).toString(16).padStart(12, "0");
+        promptedCodes.push(code);
+        tickets.push(code.repeat(6).slice(0, 64));
+        waiting.set(tickets.at(-1)!, secret);
+        return route.fulfill({ status: 202, json: { code, ticket: tickets.at(-1) }, headers });
+      }
+      expect(waiting.get(ticket)).toBe(secret);
+      // Of the first link's sign-ins, the terminal confirms only the first browser's.
+      if (secret === first) await (ticket === tickets[0] ? firstConfirmation : new Promise<void>(() => {}));
+      const session = local.issued++ === 0 ? bought(secret) : local.issued.toString(16).padStart(64, "0");
+      waiting.delete(ticket);
+      local.held.add(session);
+      return route.fulfill({ json: { session }, headers });
+    });
+    await p.route("**/api/github/**", (route) => {
+      const req = route.request();
+      local.authorizations.add(req.headers().authorization);
+      const path = new URL(req.url()).pathname.slice("/api/github".length);
+      const headers = { "x-control-app-session": "1" };
+      if (isWrite(req.method(), path, req.postData() ?? undefined)) {
+        writes.push(`${req.method()} ${path}`);
+        return route.fulfill({ status: 403, json: { message: "control-app: a local session only reads; sign out and paste a token to write" }, headers });
+      }
+      if (path === "/repos/cgwalters-forge/tracker") return route.fulfill({ json: { default_branch: "main", permissions: { push: true } }, headers });
+      return route.fulfill({ json: fixtureResponse(DATA, req.method(), path, req.postData() ?? undefined), headers });
+    });
+    return problems;
+  };
+  const signedIn = async (p: Page) => {
+    await expect(p.locator(".published")).not.toHaveText(/^Reading/);
+    await expect(p.locator(".signin")).toHaveCount(0);
+    expect(new URL(p.url()).hash).toBe("");
+  };
+  // A link opened in a tab that already shows the app, which changes only the fragment.
+  const openLink = async (secret: string) => {
+    const loaded = page.waitForEvent("load");
+    await page.evaluate((s) => { window.location.hash = `#session=${s}`; }, secret);
+    await loaded;
+  };
+  const kept = (p: Page) => p.evaluate(() => [localStorage.getItem("review.local-session"), localStorage.getItem("review.token")]);
+  problems = await open(page);
+  const direct: string[] = [];
+  page.on("request", (req) => { if (req.url().startsWith(`${API}/`)) direct.push(req.url()); });
+
+  const started = page.waitForResponse("**/api/session");
+  await page.goto(`/#session=${first}`);
+  const { code } = await (await started).json() as { code: string };
+  await expect(page.locator("#notice")).toContainText(code);
+  await expect(page.locator("#notice")).toContainText("press Enter");
+  // The open exchange deliberately keeps the page from becoming network-idle.
+  await page.screenshot({ path: `dist/screenshots/local-session-confirm-${test.info().project.name}.png` });
+  // Another browser waiting at the same time gets its own code.
+  const busy = await page.context().newPage();
+  const busyProblems = await open(busy);
+  const busyStarted = busy.waitForResponse("**/api/session");
+  await busy.goto(`/#session=${first}`);
+  const { code: busyCode } = await (await busyStarted).json() as { code: string };
+  expect(busyCode).not.toBe(code);
+  await expect(busy.locator("#notice")).toContainText(busyCode);
+  await busy.close();
+  expect(busyProblems).toEqual([]);
+  enter();
+  await signedIn(page);
+  await expect(page.locator("#writes")).toHaveText("Read-only · Enable writes");
+  expect(await kept(page)).toEqual([bought(first), null]);
+  await screenshot(page, "local-session");
+  // A local session stays read-only, and says how to write instead.
+  const dialogs: string[] = [];
+  const noted = (d: Dialog) => { dialogs.push(d.message()); void d.dismiss(); };
+  page.on("dialog", noted);
+  await page.locator("#menu-toggle").click();
+  await page.locator("#writes").click();
+  await expect(page.locator("#notice")).toContainText("sign out and paste a token");
+  await expect(page.locator("#writes")).toHaveText("Read-only · Enable writes");
+  await page.locator("#menu-toggle").click();
+  page.off("dialog", noted);
+  expect(dialogs).toEqual([]);
+  // Another tab at the plain address is signed in too.
+  const tab = await page.context().newPage();
+  const tabProblems = await open(tab);
+  await tab.goto("/");
+  await signedIn(tab);
+  await tab.close();
+  expect(tabProblems).toEqual([]);
+  // Reopening the link while signed in checks the session without trading.
+  const checkedBeforeReopen = local.checked.length;
+  await openLink(first);
+  await signedIn(page);
+  expect(local.checked.slice(checkedBeforeReopen)).toEqual([bought(first)]);
+  expect(await kept(page)).toEqual([bought(first), null]);
+  // The service restarted, and its new link is opened in this tab.
+  restart(second);
+  await openLink(second);
+  await signedIn(page);
+  expect(await kept(page)).toEqual([bought(second), null]);
+  expect(local.authorizations).toContain(`Bearer ${bought(second)}`);
+  // Only session secrets reach the proxy, never a link's.
+  expect([...local.authorizations].every((a) => a === `Bearer ${bought(first)}` || a === `Bearer ${bought(second)}`)).toBe(true);
+  expect(direct).toEqual([]);
+
+  // A remembered token, then a link the service doesn't hold: the token and its cache stay.
+  await page.locator("#menu-toggle").click();
+  const signedOut = page.waitForEvent("load");
+  await page.locator("#signout").click();
+  await signedOut;
+  expect(local.revoked).toEqual([bought(second)]);
+  await page.locator(".signin input[type=password]").fill(FIXTURE_TOKEN);
+  await page.locator("#remember").check();
+  await page.locator(".signin button[type=submit]").click();
+  await signedIn(page);
+  const databases = () => page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name));
+  const cached = await databases();
+  expect(cached.length).toBeGreaterThan(0);
+  // A new run's link: its session leaves the remembered token's cache alone, also on sign-out.
+  restart(third);
+  await openLink(third);
+  await signedIn(page);
+  expect(await kept(page)).toEqual([bought(third), FIXTURE_TOKEN]);
+  expect(await databases()).toEqual(cached);
+  await page.locator("#menu-toggle").click();
+  const localSignedOut = page.waitForEvent("load");
+  await page.locator("#signout").click();
+  await localSignedOut;
+  await signedIn(page);
+  expect(await kept(page)).toEqual([null, FIXTURE_TOKEN]);
+  expect(await databases()).toEqual(cached);
+  await openLink(stale);
+  await signedIn(page);
+  expect(local.checked.at(-1)).toBe(stale);
+  expect(await kept(page)).toEqual([null, FIXTURE_TOKEN]);
+  expect(await databases()).toEqual(cached);
+  expect(local.authorizations).not.toContain(`Bearer ${stale}`);
+  // Without a saved token, the sign-in page points at the printed link.
+  await page.evaluate(() => localStorage.removeItem("review.token"));
+  await openLink(stale);
+  await expect(page.locator(".signin .warn")).toContainText("Open the link it printed when it started");
+  // The same link can sign in again after Sign out.
+  await openLink(third);
+  await signedIn(page);
+  expect(local.revoked).toEqual([bought(second), bought(third)]);
+  expect((await kept(page))[0]).not.toBe(bought(third));
+  expect(promptedCodes).toHaveLength(5);
+  expect(writes).toEqual([]);
+  // The refused checks' 401s are expected here; anything else is not.
+  expect(problems.filter((p) => !/status of 401/.test(p))).toEqual([]);
 });
 
 /** Answers or passes the app's requests, and collects what went wrong. */

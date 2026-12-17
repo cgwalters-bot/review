@@ -35,14 +35,16 @@ const KEEPALIVE: Duration = Duration::from_secs(20);
 /// addresses, that requests may name in their Host header.
 #[cfg(test)]
 pub fn router(state: Shared, static_dir: Option<PathBuf>, allowed_hosts: Vec<String>) -> Router {
-    router_with_acp(state, static_dir, allowed_hosts, None)
+    router_with_acp(state, static_dir, allowed_hosts, None, None)
 }
 
+/// With `local`, the page's GitHub calls for a local run (see local.rs).
 pub fn router_with_acp(
     state: Shared,
     static_dir: Option<PathBuf>,
     allowed_hosts: Vec<String>,
     acp: Option<Arc<crate::acp::Bridge>>,
+    local: Option<Arc<crate::local::Session>>,
 ) -> Router {
     let api = Router::new()
         .route("/healthz", get(health))
@@ -53,6 +55,10 @@ pub fn router_with_acp(
         .with_state(state);
     let api = match acp {
         Some(bridge) => api.merge(bridge.router()),
+        None => api,
+    };
+    let api = match local {
+        Some(session) => api.merge(session.router()),
         None => api,
     };
     let app = match static_dir {
@@ -93,13 +99,18 @@ async fn allowed_host(
 /// Whether a Host header names localhost, an IP address or one of
 /// `allowed`, with or without a port.
 fn is_allowed(host: &str, allowed: &[String]) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(""),
-        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
-    };
+    let name = host_name(host);
     name.eq_ignore_ascii_case("localhost")
         || name.parse::<IpAddr>().is_ok()
         || allowed.iter().any(|a| a.eq_ignore_ascii_case(name))
+}
+
+/// A Host header's name, without its port or an IPv6 address's brackets.
+pub fn host_name(host: &str) -> &str {
+    match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    }
 }
 
 /// Liveness and build identity, independent of GitHub and refresh progress.

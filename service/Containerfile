@@ -28,7 +28,9 @@ COPY service/Cargo.toml service/Cargo.lock ./
 COPY service/src src
 ARG REVIEW_SERVICE_TAG
 ARG REVIEW_SERVICE_COMMIT
-RUN REVIEW_SERVICE_TAG="$REVIEW_SERVICE_TAG" REVIEW_SERVICE_COMMIT="$REVIEW_SERVICE_COMMIT" cargo build --release --locked
+# Only the image check sets this, to fixture-api (service/Cargo.toml).
+ARG CARGO_FEATURES
+RUN REVIEW_SERVICE_TAG="$REVIEW_SERVICE_TAG" REVIEW_SERVICE_COMMIT="$REVIEW_SERVICE_COMMIT" cargo build --release --locked ${CARGO_FEATURES:+--features "$CARGO_FEATURES"}
 
 FROM registry.access.redhat.com/ubi10/ubi-minimal
 COPY --from=service /src/target/release/control-app /usr/local/bin/control-app
@@ -38,6 +40,9 @@ WORKDIR /app
 # No state and no writes: run it with a read-only root filesystem and, for
 # anything a library may want, a tmpfs on /tmp.
 ENV TMPDIR=/tmp
+# The wildcard address the service listens on is the container's own, so a
+# terminal run may offer the local sign-in (service/README.md).
+ENV CONTROL_APP_CONTAINER=1
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/control-app"]

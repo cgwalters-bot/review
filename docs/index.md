@@ -30,7 +30,11 @@ The sign-in help lists read permissions and the additional permissions for actio
 Pasting a fine-grained token, read-only unless an action needs more, is the
 supported sign-in. The OAuth device flow stays off: GitHub's device-code and
 token endpoints don't allow CORS, so a static page can't use them without a
-relay (see "Static-site feasibility" in [design.md](design.md)).
+relay (see "Static-site feasibility" in [design.md](design.md)). Run on your
+own machine with `GH_TOKEN`, open the printed link and confirm the sign-in at
+the terminal to read without pasting. The token stays in the service, and
+writing still takes a pasted token ("Signing in locally" in
+[service/README.md](../service/README.md)).
 
 The concrete threat is an accidental write with a pasted token that already has
 write permission. Every browser session therefore starts read-only, including

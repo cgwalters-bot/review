@@ -97,7 +97,9 @@ It serves:
 - `GET /healthz`: JSON with `status: "ok"` and `version`, without touching GitHub;
 - everything else from the built app (`--static`, default `dist`).
 
-Its GitHub, Forgejo and Kubernetes clients send only GETs. The optional ACP
+Its GitHub, Forgejo and Kubernetes clients send only GETs; for a local run,
+the page's own GitHub reads go through it too (see "Signing in locally"
+below). The optional ACP
 route below can prompt a running agent; it does not use these forge tokens.
 It logs to stdout and exits cleanly on SIGTERM.
 
@@ -119,9 +121,38 @@ only when starting the service does not change its reported identity.
     npm run build -- --hosted
     cargo run --manifest-path service/Cargo.toml -- --listen 127.0.0.1:8080
 
-and open http://127.0.0.1:8080. Without a token source it uses
+and open the link it prints. Without a token source it uses
 `$GH_TOKEN`, `$GITHUB_TOKEN` or `gh auth token`; the token needs only read
 access.
+
+### Signing in locally
+
+With a token from `$GH_TOKEN`, `$GITHUB_TOKEN` or `gh auth token`, no
+`--allow-host`, a loopback `--listen` address and both input and output
+on a terminal it runs in the foreground of, the service prints a start
+link. The image sets `CONTROL_APP_CONTAINER=1`, which lets the wildcard
+address, the container's own, count as loopback; elsewhere the wildcard
+address reaches the network and gets no link. Open it, then type the code your browser shows into
+that terminal and press Enter. While the service holds the terminal's
+foreground, the terminal doesn't echo what you type, whether or not a
+browser is waiting; it echoes again once the service exits, is
+interrupted or is suspended with ^Z. A code approves only the browser it
+was issued to, once, within two minutes; a mistyped one approves
+nothing, and the terminal never prints it. Each browser that opens the
+link gets its own code: up to eight wait at once, a new one drops the
+oldest, and a new one starts at most every five seconds. Podman and
+journal readers may see the printed link, but the log alone can't
+confirm a sign-in.
+
+The page sends its GitHub reads through the service without seeing the
+GitHub token. The service forwards only GETs and GraphQL queries, whatever
+the token may do; to write, sign out and paste a token. Its session is shared with the app's other tabs on that
+port. Sign out ends that session in all those tabs; use the same link to
+sign in again or in another browser. The service keeps up to eight
+sessions, ends one its browser hasn't used for 12 hours, and drops them
+all on restart. Shared deployments and Pages still
+ask for a token. If you publish a different host port with `podman run`,
+change the printed link to use that port.
 
 Anyone who can reach the service reads what its token can, so on any
 address but loopback keep it behind a network ACL or an authenticating
@@ -724,6 +755,10 @@ first of:
   startup, so a rotated token needs a restart; deployments should use a
   file or Octo STS.
 
+The service sends the token only to https://api.github.com. The image
+check's own build, with Cargo feature `fixture-api`, sends it to a stand-in
+on 127.0.0.1 instead; no release is built with it.
+
 ### Octo STS
 
 Under Kubernetes, the service can exchange its pod's service-account token
@@ -767,7 +802,10 @@ and the built app; build it from the repository root:
 
 On any machine with a token in `$GH_TOKEN`, the published image runs with
 
-    podman run --rm -p 127.0.0.1:8080:8080 -e GH_TOKEN ghcr.io/cgwalters-forge/control-app:v0.5.0
+    podman run --rm -it -p 127.0.0.1:8080:8080 -e GH_TOKEN ghcr.io/cgwalters-forge/control-app:v0.6.0
+
+Open the printed link and confirm sign-in at the terminal. Without `-it`,
+the page asks for a token instead.
 
 Newer releases are the repository's `v*` tags, listed at
 https://github.com/cgwalters-forge/review/tags.

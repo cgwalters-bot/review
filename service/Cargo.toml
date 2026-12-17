@@ -17,9 +17,10 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 humantime = "2"
 httpdate = "1"
+libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 regex = "1"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -30,5 +31,11 @@ tower-http = { version = "0.6", features = ["fs"] }
 time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+
+[features]
+# For the image check only: send the GitHub token to a stand-in on this
+# machine's loopback, without a proxy (main.rs github_api). Never released.
+fixture-api = []

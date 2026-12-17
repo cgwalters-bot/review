@@ -1,6 +1,6 @@
 # Build the control app service's image (service/Containerfile) on pull
 # requests that change what goes into it, so a broken build shows up
-# before a v* tag tries to publish it (image.yml). It only builds: no
+# before a v* tag tries to publish it (image.yml). Build and smoke test: no
 # registry login, no push, no secrets.
 name: image-check
 
@@ -21,6 +21,11 @@ on:
       - src/**
       - static/**
       - docs/**
+      # The image check and the fixtures its stand-in for GitHub answers from.
+      - test/e2e/image-check.ts
+      - test/e2e/fixture-api.ts
+      - test/fixtures/**
+      - test/helpers.ts
 
 permissions:
   contents: read
@@ -37,26 +42,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # --help needs no token, so it shows the binary starts.
+      # --help needs no token, so it shows the binary starts. The image check
+      # runs a build that sends the token to its loopback stand-in for GitHub.
       - run: |
           podman build -f service/Containerfile -t control-app .
           podman run --rm --read-only control-app --help
-      # Start it as service/README.md documents, with a dummy token GitHub
-      # answers 401 to: the app and its docs must be served anyway, and the
-      # token must not show up in the log.
+          podman build -f service/Containerfile --build-arg CARGO_FEATURES=fixture-api -t control-app-fixture .
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      # The image check needs only Playwright, not the packages' install scripts.
+      - run: npm ci --ignore-scripts && npx playwright install --with-deps chromium
+      # Start it as service/README.md documents, with and without a terminal.
       - env:
           GH_TOKEN: image-check-dummy-token
-        run: |
-          podman run -d --name control-app -p 127.0.0.1:8080:8080 -e GH_TOKEN control-app
-          trap 'podman rm -f control-app > /dev/null' EXIT
-          check() {
-            curl -fsS --retry 30 --retry-delay 1 --retry-all-errors --max-time 5 -o /dev/null http://127.0.0.1:8080/healthz || return
-            for path in / /docs/index.html; do
-              curl -sS --max-time 5 -o /dev/null -w '%{http_code} %{content_type}\n' "http://127.0.0.1:8080$path" | grep -q '^200 text/html' || { echo "::error::$path is not a 200 HTML page"; return 1; }
-            done
-            # The first refresh logs its 401s before publishing generation 1.
-            timeout 60 bash -c 'until curl -sS --max-time 5 http://127.0.0.1:8080/api/v1/state | grep -Eq "\"generation\": *[1-9]"; do sleep 1; done' || { echo "::error::no refresh finished"; return 1; }
-            log=$(podman logs control-app 2>&1) || return
-            ! grep -qF "$GH_TOKEN" <<< "$log" || { echo "::error::the token is in the log"; return 1; }
-          }
-          check || { podman logs control-app; exit 1; }
+        run: node test/e2e/image-check.ts control-app-fixture

@@ -264,7 +264,8 @@ mod tests {
 
     async fn serve(bridge: Option<Arc<Bridge>>) -> String {
         let (_, rx) = tokio::sync::watch::channel(Arc::new(crate::state::State::empty()));
-        let app = crate::server::router_with_acp(rx, None, vec!["control.example".into()], bridge);
+        let app =
+            crate::server::router_with_acp(rx, None, vec!["control.example".into()], bridge, None);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
