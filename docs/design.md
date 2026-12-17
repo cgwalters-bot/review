@@ -37,10 +37,11 @@ periodically thereafter to detect silent drops. A prompt interrupted by a
 drop is not resent. End session closes with code 1000; Leave and closing the
 tab only drop the connection, with an unload prompt only for an unsent
 draft. Until `session/new` confirms replay, Leave asks first, since a bridge
-without replay ends the session once its client goes. While an attached turn is running, Cancel turn and End session remain
-available, but Send waits for idle. Before an initial attach, the drawer
-backs off for up to 30 minutes because older bridges may not serve until
-their first turn ends.
+without replay ends the session once its client goes. If Attach finds a turn
+running, the drawer stays attached and polls for idle, backing off from 1 s
+to 20 s. Send waits for idle, but Leave, End session and Cancel turn remain
+available. Before an initial attach, the drawer backs off for up to 30 minutes
+because older bridges may not serve until their first turn ends.
 
 The direct drawer starts a public chat by dispatching the tracker's
 `supervisor.yml` with `session: true`. It sends the selected inference pool
