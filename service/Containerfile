@@ -6,12 +6,14 @@
 #     control-app --github-token-file /run/secrets/github-token
 #
 # See service/README.md for running it under Kubernetes with Octo STS.
+# .github/workflows/image-check.yml builds it on pull requests that change
+# a COPY source below; keep its paths in sync.
 
 FROM docker.io/library/node:24-alpine AS app
 WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
-COPY build.ts tsconfig.json ./
+COPY build.ts build-docs.ts tsconfig.json ./
 COPY src src
 COPY static static
 COPY docs docs

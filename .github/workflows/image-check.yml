@@ -1,0 +1,43 @@
+# Build the control app service's image (service/Containerfile) on pull
+# requests that change what goes into it, so a broken build shows up
+# before a v* tag tries to publish it (image.yml). It only builds: no
+# registry login, no push, no secrets.
+name: image-check
+
+on:
+  pull_request:
+    # The Containerfile's COPY sources; keep the two in sync.
+    paths:
+      - .github/workflows/image-check.yml
+      - service/Containerfile
+      - service/Cargo.toml
+      - service/Cargo.lock
+      - service/src/**
+      - build.ts
+      - build-docs.ts
+      - package.json
+      - package-lock.json
+      - tsconfig.json
+      - src/**
+      - static/**
+      - docs/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # --help needs no token, so it shows the binary starts.
+      - run: |
+          podman build -f service/Containerfile -t control-app .
+          podman run --rm --read-only control-app --help
