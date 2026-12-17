@@ -767,7 +767,10 @@ and the built app; build it from the repository root:
 
 On any machine with a token in `$GH_TOKEN`, the published image runs with
 
-    podman run --rm -p 127.0.0.1:8080:8080 -e GH_TOKEN ghcr.io/cgwalters-forge/control-app:TAG
+    podman run --rm -p 127.0.0.1:8080:8080 -e GH_TOKEN ghcr.io/cgwalters-forge/control-app:v0.5.0
+
+Newer releases are the repository's `v*` tags, listed at
+https://github.com/cgwalters-forge/review/tags.
 
 `-e GH_TOKEN` passes the variable's value without putting it on the command
 line. Keep the `127.0.0.1` in `-p`: anyone who can reach the port reads
