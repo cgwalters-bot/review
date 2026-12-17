@@ -45,9 +45,13 @@ export function itemLinks(item: ChatItem): string[] {
   return [...new Set((item.links ?? []).filter((u) => chatItem(u, "")?.ref.split("#")[0] === repo))].slice(0, MAX_LINKS);
 }
 
+/** The inference pools a chat can start on, both offered by the session workflows; the first is the default. */
+export const CHAT_POOLS = ["claude", "openai"];
+
 /** Without an item, a session about nothing in particular. */
 export function sessionInputs(item: ChatItem | undefined): { prompt: string; pool: string } {
-  const pool = ["claude", "openai", "mistral"].includes(item?.pool ?? "") ? item!.pool! : "claude";
+  const pool = item?.pool ?? CHAT_POOLS[0]!;
+  if (!CHAT_POOLS.includes(pool)) throw new Error(`Chats start only on ${CHAT_POOLS.join(" or ")}, not ${JSON.stringify(pool)}.`);
   if (!item) return { prompt: "The operator opens a session.", pool };
   const ref = publicItemRef(item.ref);
   if (!ref) throw new Error("Chat needs an issue or PR reference.");

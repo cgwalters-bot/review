@@ -33,9 +33,10 @@ export type FixtureData = (typeof FIXTURE_DATA)[number];
 /** A stand-in token the app accepts at sign-in; nothing checks it. */
 export const FIXTURE_TOKEN = ["ghp", "x".repeat(24)].join("_");
 
-/** The chat session run the fixtures show live, and the endpoint its agent job's name implies. */
+/** The chat session run the fixtures show live, and the endpoint its publisher names. */
 export const SESSION_RUN = 50;
-export const SESSION_ENDPOINT = `wss://agentic-job-${SESSION_RUN}-1.tailf2eb8.ts.net/`;
+export const SESSION_DOMAIN = "example.ts.net";
+export const SESSION_ENDPOINT = `wss://agentic-job-${SESSION_RUN}-1-agent.${SESSION_DOMAIN}/`;
 /** chat.ts's TAILNET_STEP, after which a run's endpoint resolves. */
 const TAILNET_STEP = "Join the tailnet";
 
@@ -94,6 +95,10 @@ export const isWrite = (method: string, pathname: string, body: string | undefin
 export function fixtureResponse(data: FixtureData, method: string, pathname: string, body: string | undefined, now = Date.now()): unknown {
   if (isWrite(method, pathname, body)) throw new Error(`refusing ${method} ${pathname}`);
   if (pathname === "/user") return { login: "cgwalters" };
+  if (pathname === "/repos/cgwalters-forge/tracker/issues/728/comments") return [{
+    user: { login: "github-actions[bot]" },
+    body: `⏳ [supervisor](https://github.com/cgwalters-forge/tracker/actions/runs/${SESSION_RUN}) is running. Session: after the task's turn the operator attaches at \`${SESSION_ENDPOINT}\`, once the agent job's summary shows it served. **This chat is public:** write nothing in it that may not be published.`,
+  }];
   if (/\/issues\/\d+\/comments$/.test(pathname)) {
     const at = new Date(now - 60_000).toISOString();
     const pass_view = fixture("pass-view.json").pass_view;
@@ -135,8 +140,8 @@ export function fixtureResponse(data: FixtureData, method: string, pathname: str
   if (pathname === "/repos/cgwalters-forge/tracker/actions/workflows/poll.yml/runs") return { total_count: 0, workflow_runs: [] };
   // One chat session run whose agent job is on the tailnet; the browser test answers its socket.
   const sessionPath = `/repos/cgwalters-forge/tracker/actions/runs/${SESSION_RUN}`;
-  if (pathname === sessionPath || pathname === "/repos/cgwalters-forge/tracker/actions/workflows/session.yml/runs") {
-    const session = { id: SESSION_RUN, run_attempt: 1, status: "in_progress", display_title: "Operator session (claude)", created_at: new Date(now - 60_000).toISOString(), actor: { login: "cgwalters" } };
+  if (pathname === sessionPath || pathname === "/repos/cgwalters-forge/tracker/actions/workflows/supervisor.yml/runs") {
+    const session = { id: SESSION_RUN, run_attempt: 1, status: "in_progress", event: "workflow_dispatch", display_title: "Operator session (claude)", created_at: new Date(now - 60_000).toISOString(), actor: { login: "cgwalters" } };
     return pathname === sessionPath ? session : { workflow_runs: [session] };
   }
   if (pathname === "/repos/cgwalters-forge/tracker/issues/728") return { comments: 1 };

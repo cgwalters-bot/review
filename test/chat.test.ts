@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import { JSDOM } from "jsdom";
-import { AcpClient, TAILNET_STEP, chatPanel, derivedEndpoint, findLiveRuns, stageText, type ChatTiming, type RunStage } from "../src/github/chat.ts";
+import { AcpClient, TAILNET_STEP, chatPanel, dispatchSession, findSessionRuns, stageText, type ChatTiming, type RunStage } from "../src/github/chat.ts";
 import { CHAT_CONFIG, chatEndpoint, parseChatConfig, type ChatConfig } from "../src/github/chatconfig.ts";
 import { GitHub } from "../src/github/api.ts";
 import { MaybeSentError } from "../src/github/backend.ts";
@@ -16,19 +16,20 @@ const win = new JSDOM(readFileSync(new URL("../static/index.html", import.meta.u
 Object.assign(globalThis, { window: win, document: win.document, Node: win.Node, HTMLElement: win.HTMLElement,
   ResizeObserver: class { observe() {} disconnect() {} }, fetch: async () => { throw new Error("network forbidden"); } });
 const { inboxHooks } = await import("../src/github/main.ts");
-const config = { tailnetDomain: "example.ts.net", sources: [{ repo: "owner/repo", workflow: "session.yml", issue: 1, publisher: "publisher" }] };
-// The shipped configuration's shape, with the session wrapper's real status comment.
-const live: ChatConfig = { tailnetDomain: "tailf2eb8.ts.net", sources: [{ repo: "cgwalters-forge/tracker", workflow: "session.yml", issue: 728, publisher: "cgwalters-bot" }] };
+const config = { tailnetDomain: "example.ts.net", sources: [{ repo: "owner/repo", workflow: "supervisor.yml", issue: 1, publisher: "publisher" }] };
+const PUBLISHER = "github-actions[bot]";
+const live: ChatConfig = { tailnetDomain: "example.ts.net", sources: [{ repo: "cgwalters-forge/tracker", workflow: "supervisor.yml", issue: 728, publisher: PUBLISHER }] };
 const RUN = 39062677132;
 const ITEM: ChatItem = { ref: "public/project#157", title: "An item title", pool: "openai" };
-const endpointComment = (id: number) => ({
-  user: { login: "cgwalters-bot" },
-   body: `⏳ [session](https://github.com/cgwalters-forge/tracker/actions/runs/${id}) is running. Session: after the task's turn the operator attaches at \`wss://agentic-job-${id}-1.tailf2eb8.ts.net/\`, once the agent job's summary shows it served.\n\n<!-- agentic-job-run: ${id} -->\n\n<!-- agentic-job-status -->`,
+const endpoint = (id: number, attempt = 1) => `wss://agentic-job-${id}-${attempt}-agent.example.ts.net/`;
+const endpointComment = (id: number, attempt = 1) => ({
+  user: { login: PUBLISHER },
+   body: `⏳ [supervisor](https://github.com/cgwalters-forge/tracker/actions/runs/${id}) is running. Session: after the task's turn the operator attaches at \`${endpoint(id, attempt)}\`, once the agent job's summary shows it served. **This chat is public:** write nothing in it that may not be published.`,
  });
 // A publisher may name the item itself; the deployed wrapper currently doesn't.
 const statusComment = (id: number) => ({ ...endpointComment(id), body: `Context: ${ITEM.ref}. ${endpointComment(id).body}` });
 const itemPublication = (id = RUN, ref = ITEM.ref) => ({ user: { login: "cgwalters" }, body: `Context: ${ref}.\n\nSession: https://github.com/cgwalters-forge/tracker/actions/runs/${id}` });
-const published = `wss://agentic-job-${RUN}-1.tailf2eb8.ts.net/`;
+const published = endpoint(RUN);
 const ATTACH_TIMEOUT = 300;
 const FAST: Partial<ChatTiming> = { pollMs: 1, pollMaxMs: 2, startLimitMs: 5_000, appearLimitMs: 5_000, openTimeoutMs: 1_000, attachTimeoutMs: ATTACH_TIMEOUT, startupRetryMs: 1, startupRetryMaxMs: 4, reattachMs: 1, statusMs: 1 };
 
@@ -205,8 +206,8 @@ it("a failed configured provider switch retains the ended transcript", async () 
   panel.dispose(); slot.remove();
 });
 
-interface Run { id: number; run_attempt: number; status: string; display_title: string; created_at: string; run_started_at?: string; actor: { login: string } }
-const run = (status: string, id = RUN, run_attempt = 1): Run => ({ id, run_attempt, status, display_title: "Operator session (claude)", created_at: new Date().toISOString(), actor: { login: "cgwalters" } });
+interface Run { id: number; run_attempt: number; status: string; conclusion?: string; event: string; display_title: string; created_at: string; actor: { login: string } }
+const run = (status: string, id = RUN, run_attempt = 1): Run => ({ id, run_attempt, status, event: "workflow_dispatch", display_title: "Operator session (claude)", created_at: new Date().toISOString(), actor: { login: "cgwalters" } });
 
 type Answer = { status: number; body?: unknown };
 
@@ -239,10 +240,13 @@ const jobsBody = (joined: Joined) => ({
 type Publication = { user: { login: string } | null; body: string; created_at?: string; updated_at?: string };
 
 function tracker(runs: Run[] = [], comments: Publication[] = [], dispatch: Answer[] = [{ status: 204 }]) {
-  const world = { runs, unlisted: [] as Run[], comments, dispatch, onDispatch: () => {}, failRuns: 0, joined: "yes" as Joined, private: false, cancelStatus: 202 };
+  const world = { runs, unlisted: [] as Run[], comments, dispatch, onDispatch: () => {}, failRuns: 0, joined: "yes" as Joined, declined: false, private: false, cancelStatus: 202 };
   let posts = 0;
   const { fetchImpl, calls } = scriptedFetch((method, url) => {
-    if (method === "POST" && url.endsWith("/actions/workflows/session.yml/dispatches")) {
+    if (method === "POST" && url.endsWith("/actions/workflows/supervisor.yml/dispatches")) {
+      // The workflow's pool input is a choice of these two.
+      const pool = (calls.at(-1)!.body as { inputs: { pool: string } }).inputs.pool;
+      if (!["claude", "openai"].includes(pool)) return { status: 422, body: { message: `Provided value '${pool}' for input 'pool' not in the list of allowed values` } };
       const answer = world.dispatch[Math.min(posts++, world.dispatch.length - 1)]!;
       if (answer.status < 300) world.onDispatch();
       return answer;
@@ -258,12 +262,21 @@ function tracker(runs: Run[] = [], comments: Publication[] = [], dispatch: Answe
     if (pinned && world.failRuns > 0) { world.failRuns--; return { status: 500, body: { message: "Server Error" } }; }
     const byId = (id: string) => [...world.runs, ...world.unlisted].find((r) => r.id === Number(id));
     if (pinned) return { body: byId(pinned[1]!) ?? run("completed", Number(pinned[1])) };
-    if (url.includes("/actions/workflows/session.yml/runs?")) return { body: { workflow_runs: world.runs } };
+    if (url.includes("/actions/workflows/supervisor.yml/runs?")) {
+      const q = new URL(url).searchParams;
+      const status = q.get("status");
+      return { body: { workflow_runs: world.runs.filter((r) => !status || r.status === status).slice(0, Number(q.get("per_page") ?? 30)) } };
+    }
     if (url.endsWith("/issues/728")) return { body: { comments: world.comments.length } };
-    if (url.includes("/issues/728/comments?")) return { body: world.comments };
+    if (url.includes("/issues/728/comments?")) {
+      const page = Number(new URL(url).searchParams.get("page"));
+      return { body: world.comments.slice((page - 1) * 100, page * 100) };
+    }
     const jobs = url.match(/\/actions\/runs\/(\d+)(?:\/attempts\/\d+)?\/jobs\?/);
     // A run that hasn't started has no agent job yet.
-    if (jobs) return { body: jobsBody(byId(jobs[1]!)?.status === "in_progress" ? world.joined : "unlisted") };
+    if (jobs) return { body: world.declined
+      ? { jobs: [{ name: "health", status: "completed", steps: [{ name: "Fail a manual prompt the trigger declined", status: "completed", conclusion: "failure" }] }] }
+      : jobsBody(byId(jobs[1]!)?.status === "in_progress" ? world.joined : "unlisted") };
     return undefined;
   });
   const gh = new GitHub(async () => "secret-token", fetchImpl);
@@ -297,108 +310,76 @@ async function until(what: string, ok: () => boolean, ms = 3_000): Promise<void>
 it("is off with an empty configuration and confines endpoints to the configured tailnet", () => {
   assert.equal(parseChatConfig({ tailnetDomain: "", sources: [] }), undefined);
   assert.equal(chatPanel(new GitHub(async () => "token"), { config: parseChatConfig({ tailnetDomain: "", sources: [] }) }), undefined);
-  // The session's status comment is written as cgwalters-bot, and only it is trusted.
-  assert.deepEqual(CHAT_CONFIG, live);
+  assert.deepEqual(CHAT_CONFIG?.sources, live.sources);
   assert.deepEqual(parseChatConfig(config), config);
   for (const url of ["ws://runner.example.ts.net/", "wss://example.ts.net/", "wss://runner.example.ts.net.evil/", "wss://u@runner.example.ts.net/", "wss://runner.example.ts.net:444/", "wss://runner.example.ts.net/?token=x"]) assert.equal(chatEndpoint(url, config.tailnetDomain), undefined);
   assert.equal(chatEndpoint("wss://runner.example.ts.net/acp", config.tailnetDomain), "wss://runner.example.ts.net/acp");
   assert.throws(() => parseChatConfig({ ...config, tailnetDomain: "x; connect-src *" }));
   assert.equal(parseChatConfig({ ...config, sources: [{ ...config.sources[0], ref: "release/1" }] })?.sources[0]?.ref, "release/1");
   assert.throws(() => parseChatConfig({ ...config, sources: [{ ...config.sources[0], ref: "../x y" }] }));
-  assert.equal(derivedEndpoint(7, 2, "example.ts.net"), "wss://agentic-job-7-2.example.ts.net/");
 });
 
-it("finds live runs and their endpoints from the publisher, or the agent job's name, once it joined the tailnet", async () => {
+it("lists only supervisor dispatches matched to their endpoint publication", async () => {
   const cases: { name: string; runs: Run[]; comments?: { user: { login: string } | null; body: string }[]; joined?: Joined; want: { id: number; endpoint?: string }[] }[] = [
     { name: "no runs", runs: [], want: [] },
     { name: "only completed runs", runs: [run("completed")], want: [] },
-    { name: "the wrapper's status comment", runs: [run("in_progress")], comments: [statusComment(RUN)], want: [{ id: RUN, endpoint: published }] },
-    { name: "the published path wins over the derived root", runs: [run("in_progress")], comments: [{ ...statusComment(RUN), body: statusComment(RUN).body.replace(published, `${published}acp`) }], want: [{ id: RUN, endpoint: `${published}acp` }] },
-    { name: "queued, nothing published", runs: [run("queued")], want: [{ id: RUN }] },
-    { name: "held as waiting, published, the jobs don't say", runs: [run("waiting")], comments: [statusComment(RUN)], want: [{ id: RUN, endpoint: published }] },
-    { name: "starting statuses count as live", runs: ["waiting", "pending", "requested"].map((s, i) => run(s, i + 1)), want: [{ id: 1 }, { id: 2 }, { id: 3 }] },
-    { name: "in progress, nothing published: derived from the attempt", runs: [run("in_progress", RUN, 2)], want: [{ id: RUN, endpoint: `wss://agentic-job-${RUN}-2.tailf2eb8.ts.net/` }] },
+    { name: "the publisher's endpoint comment", runs: [run("in_progress")], comments: [endpointComment(RUN)], want: [{ id: RUN, endpoint: published }] },
+    { name: "use the published path", runs: [run("in_progress")], comments: [{ ...statusComment(RUN), body: statusComment(RUN).body.replace(published, `${published}acp`) }], want: [{ id: RUN, endpoint: `${published}acp` }] },
+    { name: "queued, nothing published", runs: [run("queued")], want: [] },
+    { name: "a scheduled run is not a chat", runs: [{ ...run("in_progress"), event: "schedule" }], comments: [endpointComment(RUN)], want: [] },
+    { name: "an issue comment run is not a chat", runs: [{ ...run("in_progress"), event: "issue_comment" }], want: [] },
+    { name: "an unpublished dispatch is not known to be a chat", runs: [run("in_progress")], comments: [itemPublication()], want: [] },
     // Its name doesn't resolve yet: dialing it would only teach resolvers that it doesn't exist.
     { name: "published, still joining the tailnet", runs: [run("in_progress")], comments: [statusComment(RUN)], joined: "no", want: [{ id: RUN }] },
     { name: "published, failed to join the tailnet", runs: [run("in_progress")], comments: [statusComment(RUN)], joined: "failed", want: [{ id: RUN }] },
     // The run lingers (applying, concluding) after its agent job, and bridge, are gone.
     { name: "published, the agent job has finished", runs: [run("in_progress")], comments: [statusComment(RUN)], joined: "left", want: [{ id: RUN }] },
-    { name: "published, the jobs don't say", runs: [run("in_progress")], comments: [statusComment(RUN)], joined: "unlisted", want: [{ id: RUN, endpoint: published }] },
-    { name: "nothing published, the jobs don't say: no guess", runs: [run("in_progress")], joined: "unlisted", want: [{ id: RUN }] },
-    // #728 still carries a supervisor comment from before the publisher became cgwalters-bot.
-    { name: "the stale github-actions[bot] comment", runs: [run("in_progress")], comments: [{ user: { login: "github-actions[bot]" }, body: statusComment(RUN).body }], joined: "unlisted", want: [{ id: RUN }] },
+    { name: "published, but the agent job hasn't appeared", runs: [run("in_progress")], comments: [statusComment(RUN)], joined: "unlisted", want: [{ id: RUN }] },
     {
       name: "other publishers, other runs and outside endpoints are ignored",
       runs: [run("queued")],
       comments: [
         { user: null, body: statusComment(RUN).body },
         { user: { login: "someone" }, body: statusComment(RUN).body },
-        { ...statusComment(RUN), body: statusComment(RUN).body.replaceAll("tailf2eb8.ts.net", "evil.example") },
+        { ...statusComment(RUN), body: statusComment(RUN).body.replaceAll("example.ts.net", "outside.example") },
         statusComment(RUN + 1),
       ],
-      want: [{ id: RUN }],
+      want: [],
     },
   ];
   for (const c of cases) {
     const { gh, world } = tracker(c.runs, c.comments ?? []);
     world.joined = c.joined ?? "yes";
-    const found = await findLiveRuns(gh, live);
+    const found = await findSessionRuns(gh, live);
     assert.deepEqual(found.map((r) => ({ id: r.id, ...(r.endpoint ? { endpoint: r.endpoint } : {}) })), c.want, c.name);
   }
-  // Only the last page of publications is read.
-  const { gh, calls } = tracker([run("queued")], Array.from({ length: 201 }, () => ({ user: null, body: "" })));
-  await findLiveRuns(gh, live);
-  assert.ok(calls.some((c) => c.url.endsWith("/issues/728/comments?per_page=100&page=3")));
-});
-
-it("uses only endpoint publications bound to the rerun even without the standard join step", async () => {
-  const rerun = { ...run("in_progress", RUN, 2), created_at: "2026-11-01T12:00:00Z", run_started_at: "2026-11-02T12:00:00Z" };
-  const current = { ...statusComment(RUN), body: statusComment(RUN).body.replace(published, "wss://custom.tailf2eb8.ts.net/"), created_at: "2026-11-02T12:00:01Z" };
-  const stale = { ...statusComment(RUN), body: statusComment(RUN).body.replace(published, `${published}old-acp`), created_at: rerun.created_at, updated_at: current.created_at };
-  const rerunEndpoint = `wss://agentic-job-${RUN}-2.tailf2eb8.ts.net/acp`;
-  const previous = { ...current, body: current.body.replace(`/runs/${RUN}`, `/runs/${RUN}/attempts/1`) };
-  const explicit = { user: current.user, body: current.body.replace(`/runs/${RUN}`, `/runs/${RUN}/attempts/2`) };
-  // The original run-link comment, edited during the rerun to name its endpoint.
-  const edited = { ...current, created_at: rerun.created_at, updated_at: current.created_at };
-  const untouched = { ...current, created_at: rerun.created_at, updated_at: rerun.created_at };
-  for (const [comments, want] of [
-    [[stale, previous], undefined],
-    [[untouched], undefined],
-    [[edited], "wss://custom.tailf2eb8.ts.net/"],
-    [[{ ...stale, body: `${stale.body} Now wss://custom.tailf2eb8.ts.net/` }], "wss://custom.tailf2eb8.ts.net/"],
-    [[stale, current, previous], "wss://custom.tailf2eb8.ts.net/"],
-    [[stale, explicit], "wss://custom.tailf2eb8.ts.net/"],
-    [[{ ...edited, body: edited.body.replace("wss://custom.tailf2eb8.ts.net/", rerunEndpoint) }], rerunEndpoint],
-  ] as const) {
-    const { gh, world } = tracker([rerun], [...comments]);
-    world.joined = "unlisted";
-    const [found] = await findLiveRuns(gh, live);
-    assert.equal(found?.endpoint, want);
-    assert.deepEqual(found?.items, [ITEM.ref]);
-  }
+  // The newest 100 comments can span two pages.
+  const other = () => ({ user: null, body: "" });
+  const { gh, calls } = tracker([run("in_progress")], [...Array.from({ length: 199 }, other), endpointComment(RUN), other()]);
+  assert.equal((await findSessionRuns(gh, live))[0]?.endpoint, published);
+  assert.ok(calls.some((c) => c.url.includes("/supervisor.yml/runs?event=workflow_dispatch&")));
+  assert.deepEqual(calls.filter((c) => c.url.includes("/issues/728/comments?")).map((c) => new URL(c.url).searchParams.get("page")), ["3", "2"]);
+  // More newer finished runs than a page holds don't hide a live chat.
+  const newer = Array.from({ length: 12 }, (_, i) => run("completed", RUN + 12 - i));
+  const busy = tracker([...newer, run("in_progress")], [endpointComment(RUN)]);
+  assert.deepEqual((await findSessionRuns(busy.gh, live)).map((r) => r.id), [RUN]);
 });
 
 it("binds a published endpoint to both the run and the attempt in its hostname", async () => {
-  const rerun = { ...run("in_progress", 100, 2), created_at: "2026-11-01T12:00:00Z", run_started_at: "2026-11-02T12:00:00Z" };
-  const host = (id: number, attempt: number) => `wss://agentic-job-${id}-${attempt}.tailf2eb8.ts.net/`;
-  const runLink = "https://github.com/cgwalters-forge/tracker/actions/runs/100/attempts/2";
-  // A comment for run 100's second attempt listing runs 101 and 100, in that order.
-  const listing = (...endpoints: string[]) => ({ user: { login: "cgwalters-bot" }, body: `Context: ${ITEM.ref}. [session](${runLink}) attaches at ${endpoints.join(" or ")}` });
-  const custom = "wss://custom.tailf2eb8.ts.net/";
+  const rerun = run("in_progress", 100, 2);
+  const runLink = "https://github.com/cgwalters-forge/tracker/actions/runs/100";
+  const listing = (...endpoints: string[]) => ({ user: { login: PUBLISHER }, body: `Context: ${ITEM.ref}. [supervisor](${runLink}) attaches at ${endpoints.join(" or ")}` });
+  const current = endpoint(100, 2);
   for (const [comments, want] of [
-    [[listing(host(101, 2), host(100, 2))], host(100, 2)],
-    [[listing(host(101, 1), host(100, 2))], host(100, 2)],
-    [[listing(host(100, 1), host(100, 2))], host(100, 2)],
-    [[listing(host(101, 2), host(100, 1))], undefined],
-    [[listing(host(100, 1), custom)], custom],
-    [[listing(host(101, 2), custom)], undefined],
-    [[listing(custom, "wss://other.tailf2eb8.ts.net/")], undefined],
+    [[listing(endpoint(101, 2), current)], current],
+    [[listing(endpoint(100, 1), current)], current],
+    [[listing(endpoint(101, 2), endpoint(100, 1))], undefined],
+    [[listing(current.replace("-agent.", "."))], undefined],
     // An ambiguous newest publication doesn't fall back to an older one.
-    [[listing(custom), listing(host(101, 2), custom)], undefined],
+    [[listing(current), listing(current, `${current}acp`)], undefined],
   ] as const) {
-    const { gh, world } = tracker([rerun], [...comments]);
-    world.joined = "unlisted";
-    const [found] = await findLiveRuns(gh, live);
+    const { gh } = tracker([rerun], [...comments]);
+    const [found] = await findSessionRuns(gh, live);
     assert.equal(found?.endpoint, want, comments.at(-1)!.body);
   }
 });
@@ -413,9 +394,9 @@ it("says where a live run is from its jobs' steps", async () => {
     { status: "in_progress", joined: "left", want: { phase: "left" } },
   ];
   for (const c of cases) {
-    const { gh, world } = tracker([run(c.status)]);
+    const { gh, world } = tracker([run(c.status)], [endpointComment(RUN)]);
     world.joined = c.joined;
-    const [found] = await findLiveRuns(gh, live);
+    const [found] = await findSessionRuns(gh, live);
     assert.deepEqual(found?.stage, c.want, `${c.status} ${c.joined}`);
   }
   const working = stageText({ status: "in_progress", stage: { phase: "working", since: TURN_STARTED } });
@@ -485,36 +466,42 @@ it("shows no session when nothing runs, without connecting", async () => {
   m.panel.dispose();
 });
 
-const details = { ref: "main", inputs: sessionInputs(ITEM), return_run_details: true };
+const inputs = { session: "true", pool: "openai", prompt: "Context: public/project#157. The operator opens a session about it and its current ask." };
+const details = { ref: "main", inputs, return_run_details: true };
 for (const c of [
   { answers: [{ status: 204 }], bodies: [details] },
   { answers: [{ status: 200, body: { workflow_run_id: RUN } }], bodies: [details] },
-  { answers: [{ status: 422, body: { message: "Invalid request: return_run_details is not a permitted key" } }, { status: 204 }], bodies: [details, { ref: "main", inputs: sessionInputs(ITEM) }] },
+  { answers: [{ status: 422, body: { message: "Invalid request: return_run_details is not a permitted key" } }, { status: 204 }], bodies: [details, { ref: "main", inputs }] },
 ]) {
-  it(`Start dispatches once (HTTP ${c.answers.map((a) => a.status).join(" then ")}), waits for the run, then attaches`, async () => {
+  it(`Start sends the supervisor inputs (HTTP ${c.answers.map((a) => a.status).join(" then ")})`, async () => {
     const t = tracker([], [], c.answers);
     t.world.onDispatch = () => { t.world.runs = [run("queued")]; };
     const m = mount(t.gh);
     await until("the first look", () => !m.button(/Start session/).disabled);
+    assert.match(m.pane().textContent!, /This chat is public/);
     m.button(/Start session/).click();
-    await until("starting", () => m.state() === "starting");
-    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 3));
-    // Even if the button were enabled, a second Start while starting does nothing.
-    m.button(/Start|Attach/).disabled = false;
-    m.button(/Start|Attach/).click();
-    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 3));
-    assert.equal(m.state(), "starting");
-    assert.equal(m.sockets.length, 0);
-    assert.deepEqual(t.dispatches().map((d) => d.url), c.bodies.map(() => "https://api.github.com/repos/cgwalters-forge/tracker/actions/workflows/session.yml/dispatches"));
-    assert.deepEqual(t.dispatches().map((d) => d.body), c.bodies);
-    // A 204 names no run: the one that showed is only offered, never associated.
     const named = c.answers.at(-1)!.status === 200;
-    if (!named) {
-      assert.equal(m.button(/Attach existing/).hidden, false);
-      m.button(/Attach existing/).click();
+    if (named) {
+      await until("following the queued run", () => /run is queued/.test(m.status()));
+      // Even if the button were enabled, a second Start while starting does nothing.
+      m.button(/Start|Attach/).disabled = false;
+      m.button(/Start|Attach/).click();
+    } else {
+      await until("unconfirmed dispatch receipt", () => /didn't return a run ID/.test(m.status()));
+      assert.equal(m.button(/^Check$/).disabled, false);
+      assert.equal(m.button(/^Start session$/).disabled, false);
     }
+    assert.equal(m.sockets.length, 0);
+    assert.deepEqual(t.dispatches().map((d) => d.url), c.bodies.map(() => "https://api.github.com/repos/cgwalters-forge/tracker/actions/workflows/supervisor.yml/dispatches"));
+    assert.deepEqual(t.dispatches().map((d) => d.body), c.bodies);
+    // With no ID, a later Check can discover published sessions as usual.
     t.world.runs = [run("in_progress")];
     t.world.comments.push(endpointComment(RUN));
+    if (!named) {
+      m.button(/^Check$/).click();
+      await until("published session offered", () => !m.button(/Attach existing/).hidden);
+      m.button(/Attach existing/).click();
+    }
     await until("connected", () => m.state() === "connected");
     assert.deepEqual(m.sockets.map((s) => s.url), [published]);
     assert.deepEqual(m.sockets[0]!.sent.map((s) => s.method), ["initialize", "session/new", "_session/status"]);
@@ -526,6 +513,143 @@ for (const c of [
     assert.equal(m.panel.attached(), false);
   });
 }
+
+it("offers a chat published after an unnamed dispatch without claiming it", async (test) => {
+  const t = tracker();
+  // Published a while after GitHub's 204, so only polling finds it.
+  t.world.onDispatch = () => { setTimeout(() => { t.world.runs = [run("in_progress")]; t.world.comments.push(endpointComment(RUN)); }, 20); };
+  const m = mount(t.gh);
+  const asked: string[] = [];
+  Object.assign(globalThis, { confirm: (text: string) => { asked.push(text); return false; } });
+  test.after(() => m.panel.dispose());
+  await until("initial look", () => !m.button(/^Start session$/).disabled);
+  m.button(/^Start session$/).click();
+  await until("published chat offered", () => !m.button(/Attach existing/).hidden);
+  assert.match(m.status(), /may not be the one just dispatched/);
+  assert.match(m.status(), /didn't return a run ID/);
+  assert.equal(m.sockets.length, 0);
+  m.button(/Attach existing/).click();
+  await until("connected", () => m.state() === "connected");
+  assert.deepEqual(m.sockets.map((s) => s.url), [published]);
+  assert.equal(t.dispatches().length, 1);
+  assert.deepEqual(asked, []);
+});
+
+it("dispatches once beside a pending supervisor run, and asks before starting again", async (test) => {
+  const t = tracker([run("pending")]);
+  const m = mount(t.gh);
+  const asked: string[] = [];
+  let answer = false;
+  Object.assign(globalThis, { confirm: (text: string) => { asked.push(text); return answer; } });
+  test.after(() => m.panel.dispose());
+  await until("initial look", () => !m.button(/^Start session$/).disabled);
+  m.button(/^Start session$/).click();
+  await until("unconfirmed dispatch receipt", () => /didn't return a run ID/.test(m.status()));
+  m.button(/^Start session$/).click();
+  await until("retry declined", () => /Not started/.test(m.status()));
+  assert.equal(asked.length, 1);
+  assert.equal(t.dispatches().length, 1);
+  answer = true;
+  m.button(/^Start session$/).click();
+  await until("confirmed retry", () => t.dispatches().length === 2);
+  assert.equal(asked.length, 2);
+});
+
+it("treats a dispatch whose answer is lost as unnamed, and a refused one as an error", async () => {
+  for (const [status, unnamed] of [[502, true], [400, false]] as const) {
+    const t = tracker([], [], [{ status, body: { message: "Dispatch failed" } }]);
+    const m = mount(t.gh);
+    const asked: string[] = [];
+    Object.assign(globalThis, { confirm: (text: string) => { asked.push(text); return false; } });
+    await until("initial look", () => !m.button(/^Start session$/).disabled);
+    m.button(/^Start session$/).click();
+    await until("dispatch answered", () => !m.button(/^Start session$/).disabled);
+    assert.match(m.status(), unnamed ? /didn't return a run ID/ : /Dispatch failed/, String(status));
+    m.button(/^Start session$/).click();
+    await until("second Start", () => !m.button(/^Start session$/).disabled && (unnamed ? asked.length === 1 : t.dispatches().length === 2));
+    assert.equal(t.dispatches().length, unnamed ? 1 : 2, String(status));
+    m.panel.dispose();
+  }
+});
+
+it("keeps the unnamed dispatch warning past any published run until the operator agrees to start again", async (test) => {
+  const t = tracker();
+  const m = mount(t.gh);
+  Object.assign(globalThis, { confirm: () => false });
+  test.after(() => m.panel.dispose());
+  await until("initial look", () => !m.button(/^Start session$/).disabled);
+  m.button(/^Start session$/).click();
+  await until("unconfirmed dispatch receipt", () => /didn't return a run ID/.test(m.status()));
+  // A chat published since may be another tab's: it doesn't stand for this dispatch.
+  t.world.runs = [run("in_progress")];
+  t.world.comments.push(endpointComment(RUN));
+  m.button(/^Check$/).click();
+  await until("published run shown", () => !m.button(/^Check$/).disabled && /Attach existing.*didn't return a run ID/.test(m.status()));
+  t.world.runs = [];
+  m.button(/^Check$/).click();
+  await until("run gone", () => !m.button(/^Check$/).disabled && /^GitHub didn't return a run ID/.test(m.status()));
+  assert.equal(t.dispatches().length, 1);
+});
+
+it("keeps a named run's ID after polling stops, and asks before starting another while it can't be read", async (test) => {
+  const t = tracker([], [], [{ status: 200, body: { workflow_run_id: RUN } }]);
+  t.world.onDispatch = () => { t.world.runs = [run("queued")]; t.world.failRuns = 1_000; };
+  const m = mount(t.gh, [], { appearLimitMs: 20 });
+  let answer = false;
+  Object.assign(globalThis, { confirm: () => answer });
+  test.after(() => m.panel.dispose());
+  await until("initial look", () => !m.button(/^Start session$/).disabled);
+  m.button(/^Start session$/).click();
+  await until("polling gave up", () => /No session run appeared/.test(m.status()));
+  m.button(/^Check$/).click();
+  await until("unreadable run reported", () => !m.button(/^Check$/).disabled && new RegExp(`Couldn't read run ${RUN}, started here: .*Server Error`).test(m.status()));
+  m.button(/^Start session$/).click();
+  await until("start declined", () => !m.button(/^Start session$/).disabled && /Couldn't read run/.test(m.status()));
+  assert.equal(t.dispatches().length, 1);
+  // Still queued and unpublished, so only its ID finds it.
+  t.world.failRuns = 0;
+  m.button(/^Check$/).click();
+  await until("queued run shown", () => /run is queued/.test(m.status()));
+  answer = true;
+  m.button(/End run/).click();
+  await until("cancelled", () => t.calls.some((c) => c.method === "POST" && c.url.endsWith(`/actions/runs/${RUN}/cancel`)));
+  assert.equal(t.dispatches().length, 1);
+});
+
+it("reports a declined supervisor chat even if it fails before the first poll, and offers retry", async (test) => {
+  const t = tracker([], [], [{ status: 200, body: { workflow_run_id: RUN } }]);
+  t.world.onDispatch = () => {
+    t.world.runs = [{ ...run("completed"), conclusion: "failure" }];
+    t.world.declined = true;
+  };
+  const m = mount(t.gh);
+  test.after(() => m.panel.dispose());
+  await until("initial look", () => !m.button(/^Start session$/).disabled);
+  m.button(/^Start session$/).click();
+  await until("declined", () => m.state() === "ended");
+  assert.match(m.status(), /declined this chat.*another supervisor agent is active/);
+  assert.equal(m.button(/^Start again$/).disabled, false);
+  assert.match(m.pane().querySelector<HTMLAnchorElement>(".chat-run")!.href, new RegExp(`/runs/${RUN}$`));
+  assert.equal(m.sockets.length, 0);
+  assert.equal(t.world.comments.length, 0);
+});
+
+it("on Check, reports a named run declined after polling stopped, with its link", async (test) => {
+  const t = tracker([], [], [{ status: 200, body: { workflow_run_id: RUN } }]);
+  t.world.onDispatch = () => { t.world.unlisted = [run("queued")]; };
+  const m = mount(t.gh, [], { startLimitMs: 20 });
+  test.after(() => m.panel.dispose());
+  await until("initial look", () => !m.button(/^Start session$/).disabled);
+  m.button(/^Start session$/).click();
+  await until("polling gave up", () => /Gave up waiting/.test(m.status()));
+  t.world.unlisted = [{ ...run("completed"), conclusion: "failure" }];
+  t.world.declined = true;
+  m.button(/^Check$/).click();
+  await until("declined", () => m.state() === "ended");
+  assert.match(m.status(), /declined this chat/);
+  assert.match(m.pane().querySelector<HTMLAnchorElement>(".chat-run")!.href, new RegExp(`/runs/${RUN}$`));
+  assert.equal(t.dispatches().length, 1);
+});
 
 it("never closes a socket that opened while attach is slow until the ACP timeout, then reattaches", async () => {
   const t = tracker([run("in_progress")], [statusComment(RUN)]);
@@ -558,7 +682,7 @@ it("reattaches when the bridge turns the client away unanswered, as while anothe
 });
 
 it("keeps polling a starting run through a failed GitHub read", async () => {
-  const t = tracker([run("queued")], [{ user: { login: "cgwalters-bot" }, body: `public/project#157 https://github.com/cgwalters-forge/tracker/actions/runs/${RUN}` }]);
+  const t = tracker([run("queued")], [statusComment(RUN)]);
   const m = mount(t.gh);
   await until("the queued run", () => m.button(/Attach/)?.disabled === false);
   m.button(/Attach/).click();
@@ -571,16 +695,16 @@ it("keeps polling a starting run through a failed GitHub read", async () => {
   m.panel.dispose();
 });
 
-it("attaches to a live run instead of starting another, by its publication or its job's name", async () => {
-  for (const c of [{ comments: [statusComment(RUN)], attempt: 1 }, { comments: [{ user: { login: "cgwalters-bot" }, body: `public/project#157 https://github.com/cgwalters-forge/tracker/actions/runs/${RUN}` }], attempt: 3 }]) {
-    const t = tracker([run("in_progress", RUN, c.attempt)], c.comments);
+it("attaches to a published session instead of starting another", async () => {
+  for (const attempt of [1, 3]) {
+    const t = tracker([run("in_progress", RUN, attempt)], [endpointComment(RUN, attempt), itemPublication()]);
     const m = mount(t.gh);
     await until("the live run", () => m.state() === "waiting" && m.button(/Attach/)?.disabled === false);
     assert.equal(m.sockets.length, 0, "never connects on page load");
     assert.match(m.pane().querySelector(".chat-state")!.textContent!, /not attached/);
     m.button(/Attach/).click();
     await until("connected", () => m.state() === "connected");
-    assert.deepEqual(m.sockets.map((s) => s.url), [`wss://agentic-job-${RUN}-${c.attempt}.tailf2eb8.ts.net/`]);
+    assert.deepEqual(m.sockets.map((s) => s.url), [endpoint(RUN, attempt)]);
     assert.equal(t.dispatches().length, 0);
     assert.ok(m.sockets[0]!.sent.every((s) => !JSON.stringify(s).includes("secret-token")));
     m.panel.dispose();
@@ -811,9 +935,10 @@ it("requires confirmation before replacing an ACP session and resets replay on a
   m.sockets[2]!.say(2, "current session");
   m.button(/^Leave$/).click();
   t.world.runs = [run("in_progress", RUN, 2)];
+  t.world.comments.push(endpointComment(RUN, 2));
   m.button(/^Attach$/).click();
   await until("connected to new attempt", () => m.state() === "connected");
-  assert.equal(m.sockets[3]!.url, derivedEndpoint(RUN, 2, live.tailnetDomain));
+  assert.equal(m.sockets[3]!.url, endpoint(RUN, 2));
   assert.equal(m.sockets[3]!.sent[1].params._meta.botHarness.since, 0);
   assert.equal(log.textContent, "second attempt");
 });
@@ -942,6 +1067,7 @@ it("ends recovery when the pinned endpoint is gone and never dispatches from Att
   assert.equal(m.sockets.length, 0);
   assert.equal(t.dispatches().length, 0);
   t.world.runs = [run("in_progress", RUN, 2)];
+  t.world.comments.push(endpointComment(RUN, 2));
   m.button(/^Check$/).click();
   await until("offered attach for next attempt", () => m.button(/^Attach$/)?.disabled === false);
   m.button(/^Attach$/).click();
@@ -1087,7 +1213,7 @@ it("a draft restored after sign-in starts nothing until it is cleared", async (t
 for (const mode of ["hang", "fail"] as const) {
   it(`can discover another session after leaving a dispatched run (${mode})`, async (test) => {
     const t = tracker([], [], [{ status: 200, body: { workflow_run_id: RUN } }]);
-    t.world.onDispatch = () => { t.world.runs = [run("in_progress")]; };
+    t.world.onDispatch = () => { t.world.runs = [run("in_progress")]; t.world.comments.push(endpointComment(RUN)); };
     const m = mount(t.gh, [mode], { startupRetryMs: 1_000 });
     test.after(() => m.panel.dispose());
     await until("Start available", () => !m.button(/^Start session$/).disabled);
@@ -1098,12 +1224,12 @@ for (const mode of ["hang", "fail"] as const) {
     assert.equal(m.button(/^Attach$/).disabled, false);
     const second = { ...ITEM, ref: "public/project#158", title: "Another item" };
     t.world.runs = [run("completed"), run("in_progress", RUN + 1)];
-    t.world.comments.push(itemPublication(RUN + 1, second.ref));
+    t.world.comments.push(endpointComment(RUN + 1), itemPublication(RUN + 1, second.ref));
     m.panel.open(second);
     await until("new item and run", () => m.slot.querySelector("h2")?.textContent === second.title && m.button(/^Attach$/)?.disabled === false);
     m.button(/^Attach$/).click();
     await until("connected", () => m.state() === "connected");
-    assert.equal(m.sockets[1]!.url, derivedEndpoint(RUN + 1, 1, live.tailnetDomain));
+    assert.equal(m.sockets[1]!.url, endpoint(RUN + 1));
     assert.equal(t.dispatches().length, 1);
   });
 }
@@ -1302,7 +1428,7 @@ it("opens from an item's Chat button, keeping titles and bodies out of public in
   const m = mount(t.gh);
   await until("initial look", () => !m.button(/Start session/).disabled);
   m.button(/Close drawer/).click();
-  const item = { ...chatItem("https://github.com/public/project/issues/158", "Private-looking title <img>", "mistral")!, body: "DO NOT PUBLISH ISSUE BODY" };
+  const item = { ...chatItem("https://github.com/public/project/issues/158", "Private-looking title <img>", "openai")!, body: "DO NOT PUBLISH ISSUE BODY" };
   const button = chatButton(item)!;
   document.body.append(button);
   button.click();
@@ -1312,9 +1438,10 @@ it("opens from an item's Chat button, keeping titles and bodies out of public in
   await until("item lookup", () => !m.button(/Start session/).disabled);
   m.button(/Start session/).click();
   await until("dispatch", () => t.dispatches().length === 1);
-  assert.deepEqual(t.dispatches()[0]!.body, { ref: "main", return_run_details: true, inputs: { prompt: "Context: public/project#158. The operator opens a session about it and its current ask.", pool: "mistral" } });
+  assert.deepEqual(t.dispatches()[0]!.body, { ref: "main", return_run_details: true, inputs: { session: "true", prompt: "Context: public/project#158. The operator opens a session about it and its current ask.", pool: "openai" } });
   assert.doesNotMatch(JSON.stringify(t.dispatches()[0]!.body), /Private-looking|PUBLISH ISSUE BODY|img/);
-  assert.equal(sessionInputs({ ...ITEM, pool: "not-a-pool" }).pool, "claude");
+  assert.equal(sessionInputs({ ref: ITEM.ref, title: "" }).pool, "claude");
+  for (const pool of ["mistral", "not-a-pool", ""]) assert.throws(() => sessionInputs({ ...ITEM, pool }), /only on claude or openai/);
   assert.throws(() => sessionInputs({ ref: "invalid\nbody", title: "x" }));
   assert.equal(chatItem("https://evil.test/public/project/issues/1", "x"), undefined);
   button.remove(); m.panel.dispose();
@@ -1326,6 +1453,18 @@ it("refuses to publish references to a private repository", async () => {
   await until("initial look", () => !m.button(/Start session/).disabled);
   m.button(/Start session/).click();
   await until("visibility refusal", () => /public repository/.test(m.status()));
+  assert.equal(t.dispatches().length, 0);
+  m.panel.dispose();
+});
+
+it("refuses a pool the session workflows don't offer before dispatching", async () => {
+  const t = tracker();
+  const m = mount(t.gh);
+  await until("initial look", () => !m.button(/Start session/).disabled);
+  m.panel.open({ ...ITEM, pool: "mistral" });
+  await until("item lookup", () => !m.button(/Start session/).disabled);
+  m.button(/Start session/).click();
+  await until("pool refusal", () => /only on claude or openai, not "mistral"/.test(m.status()));
   assert.equal(t.dispatches().length, 0);
   m.panel.dispose();
 });
@@ -1351,33 +1490,30 @@ it("matches public item URLs too, but requires the exact publication run URL", a
   const comment = statusComment(RUN);
   comment.body = comment.body.replace("public/project#157", "https://github.com/public/project/pull/157");
   const t = tracker([run("in_progress")], [comment]);
-  assert.deepEqual((await findLiveRuns(t.gh, live))[0]?.items, [ITEM.ref]);
+  assert.deepEqual((await findSessionRuns(t.gh, live))[0]?.items, [ITEM.ref]);
   t.world.comments = [{ ...comment, body: comment.body.replace(`/runs/${RUN}`, `/runs/${RUN}9`) }];
-  assert.deepEqual((await findLiveRuns(t.gh, live))[0]?.items, []);
+  assert.deepEqual(await findSessionRuns(t.gh, live), []);
 });
 
-it("an unrelated or untrusted publication never auto-attaches or starts a second session", async () => {
-  for (const publisher of ["cgwalters-bot", "someone-else"]) {
-    const comment = statusComment(RUN);
-    comment.user.login = publisher;
-    if (publisher === "cgwalters-bot") comment.body = comment.body.replace("public/project#157", "public/project#158");
-    const t = tracker([run("in_progress")], [comment]);
-    const m = mount(t.gh);
-    await until("lookup", () => !m.button(/^Check$/).disabled);
-    assert.equal(m.button(/^Attach$/).disabled, true);
-    assert.equal(m.sockets.length, 0);
-    assert.equal(t.dispatches().length, 0);
-    assert.equal(m.button(/End run/).hidden, false);
-    m.button(/Attach existing session/).click();
-    await until("explicit attach", () => m.state() === "connected");
-    assert.equal(m.sockets.length, 1);
-    assert.equal(t.dispatches().length, 0);
-    m.panel.dispose();
-  }
+it("a session about another item can only be explicitly attached", async () => {
+  const comment = statusComment(RUN);
+  comment.body = comment.body.replace("public/project#157", "public/project#158");
+  const t = tracker([run("in_progress")], [comment]);
+  const m = mount(t.gh);
+  await until("lookup", () => !m.button(/^Check$/).disabled);
+  assert.equal(m.button(/^Attach$/).disabled, true);
+  assert.equal(m.sockets.length, 0);
+  assert.equal(t.dispatches().length, 0);
+  assert.equal(m.button(/End run/).hidden, false);
+  m.button(/Attach existing session/).click();
+  await until("explicit attach", () => m.state() === "connected");
+  assert.equal(m.sockets.length, 1);
+  assert.equal(t.dispatches().length, 0);
+  m.panel.dispose();
 });
 
 it("a second Chat while starting offers to end the current run", async () => {
-  const t = tracker([run("queued")], [itemPublication()]);
+  const t = tracker([run("queued")], [statusComment(RUN)]);
   const m = mount(t.gh);
   await until("queued run", () => m.button(/^Attach$/)?.disabled === false);
   m.button(/^Attach$/).click();
@@ -1394,7 +1530,7 @@ it("a second Chat while starting offers to end the current run", async () => {
 });
 
 it("Check prefers a newly matched publication over a previously observed unrelated run", async () => {
-  const t = tracker([run("in_progress", RUN + 1), run("in_progress")], [endpointComment(RUN + 1)]);
+  const t = tracker([run("in_progress", RUN + 1), run("in_progress")], [endpointComment(RUN + 1), endpointComment(RUN)]);
   const m = mount(t.gh);
   await until("first look", () => !m.button(/^Check$/).disabled);
   assert.equal(m.button(/^Attach$/).disabled, true);
@@ -1418,16 +1554,17 @@ it("a reload attaches using the operator's reference-only publication and the re
   m.panel.dispose();
 });
 
-it("only offers a run that shows after a 204 dispatch, even when it is another tab's", async () => {
+it("does not adopt another tab's run when a 204 dispatch returns no ID", async () => {
   const t = tracker();
   // Another tab's dispatch shows first; this tab's shows a poll later.
-  t.world.onDispatch = () => { t.world.runs = [run("in_progress", RUN + 1)]; };
+  t.world.onDispatch = () => { t.world.runs = [run("in_progress", RUN + 1)]; t.world.comments.push(endpointComment(RUN + 1)); };
   const m = mount(t.gh);
   await until("initial look", () => !m.button(/Start session/).disabled);
   m.button(/Start session/).click();
-  await until("offered", () => !m.button(/Attach existing/).hidden);
-  assert.match(m.status(), /didn't say which run/);
-  assert.equal(m.button(/Start session|Attach$/).disabled, true);
+  await until("unconfirmed dispatch receipt", () => /didn't return a run ID/.test(m.status()));
+  assert.equal(m.button(/Attach existing/).hidden, true);
+  assert.match(m.pane().querySelector<HTMLAnchorElement>(".chat-run")!.href, /\/actions\/workflows\/supervisor\.yml$/);
+  assert.equal(m.button(/^Check$/).disabled, false);
   t.world.runs = [run("in_progress", RUN + 1), run("in_progress")];
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 3));
   assert.equal(t.dispatches().length, 1);
@@ -1443,13 +1580,14 @@ for (const originalRemains of [true, false]) {
     const m = mount(t.gh);
     await until("initial look", () => !m.button(/Start session/).disabled);
     m.button(/Start session/).click();
-    await until("association", () => t.calls.some((c) => c.method === "POST" && c.url.endsWith("/comments")));
+    await until("following queued run", () => /run is queued/.test(m.status()));
     t.world.runs = [run("in_progress", RUN + 1), ...(originalRemains ? [run("queued")] : [])];
     if (originalRemains) {
       // Several polls must keep the pinned queued run, not follow the new one.
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(m.state(), "starting");
       t.world.runs = [run("in_progress", RUN + 1), run("in_progress")];
+      t.world.comments.push(endpointComment(RUN + 1), endpointComment(RUN));
       await until("original connected", () => m.state() === "connected");
       assert.deepEqual(m.sockets.map((s) => s.url), [published]);
     } else {
@@ -1473,7 +1611,7 @@ it("starts a plain chat from Needs you, about no item, then ends it", async () =
   await until("the first look", () => !m.button(/Start session/).disabled);
   m.button(/Start session/).click();
   await until("connected", () => m.state() === "connected");
-  assert.deepEqual(t.dispatches().map((d) => d.body), [{ ref: "main", return_run_details: true, inputs: { prompt: "The operator opens a session.", pool: "claude" } }]);
+  assert.deepEqual(t.dispatches().map((d) => d.body), [{ ref: "main", return_run_details: true, inputs: { session: "true", prompt: "The operator opens a session.", pool: "claude" } }]);
   // No item: no visibility read, and no association published on #728.
   assert.ok(!t.calls.some((c) => c.url.includes("/repos/public/") || (c.method === "POST" && c.url.endsWith("/comments"))));
   assert.equal(m.button(/Answer/).hidden, true);

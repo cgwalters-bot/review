@@ -19,7 +19,8 @@
 import { expect, type Page, test } from "@playwright/test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { relative } from "node:path";
-import { DECISION, FIXTURE_DATA, type FixtureData, FIXTURE_TOKEN, fixtureResponse, isWrite, SESSION_ENDPOINT } from "../e2e/fixture-api.ts";
+import { CHAT_CONFIG } from "../../src/github/chatconfig.ts";
+import { DECISION, FIXTURE_DATA, type FixtureData, FIXTURE_TOKEN, fixtureResponse, isWrite, SESSION_DOMAIN, SESSION_ENDPOINT } from "../e2e/fixture-api.ts";
 import { countProblems, DIAGNOSTICS, diagnosticTexts, liveReport, type ViewReport } from "../e2e/live-report.ts";
 
 const API = "https://api.github.com";
@@ -359,6 +360,11 @@ const PROPOSALS = [
 test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   test.skip(!!LIVE_TOKEN, "the session socket is answered here, from fixtures only");
   problems = await serve(page);
+  // Swap the deployment domain for the fixture domain in both config and CSP.
+  await page.route((url) => url.href === test.info().project.use.baseURL || url.href === `${test.info().project.use.baseURL}app.js`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replaceAll(CHAT_CONFIG!.tailnetDomain, SESSION_DOMAIN) });
+  });
   // The session bridge: ACP over the socket, answering a prompt with the proposals.
   let running = true;
   await page.routeWebSocket(SESSION_ENDPOINT, (ws) => ws.onMessage((text) => {
@@ -381,6 +387,7 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   await page.locator(".signin button[type=submit]").click();
   await page.getByRole("button", { name: "Start a chat", exact: true }).first().click();
   const chat = page.getByRole("region", { name: "Session chat" });
+  await expect(chat.getByText("This chat is public.", { exact: false })).toBeVisible();
   await chat.getByRole("button", { name: "Attach", exact: true }).click();
   await expect(chat.getByText("Attached; waiting for the agent's turn to finish…")).toBeVisible();
   await expect(chat.getByRole("button", { name: "Leave", exact: true })).toBeEnabled();
@@ -408,7 +415,7 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   const draft = chat.getByRole("textbox", { name: "Prompt" });
   await draft.fill("Unsent draft");
   await chat.getByRole("button", { name: "Leave", exact: true }).click();
-  await page.route(/\/actions\/workflows\/session\.yml\/runs\?/, (route) => route.fulfill({ status: 401, json: { message: "Bad credentials" } }), { times: 1 });
+  await page.route(/\/actions\/workflows\/supervisor\.yml\/runs\?/, (route) => route.fulfill({ status: 401, json: { message: "Bad credentials" } }), { times: 1 });
   await chat.getByRole("button", { name: "Check", exact: true }).click();
   await expect(page.locator(".signin .warn")).toContainText("expired or was revoked");
   await page.route(`${API}/user`, (route) => route.fulfill({ status: 401, json: { message: "Bad credentials" } }), { times: 1 });
@@ -423,4 +430,34 @@ test("Chat shows an agent's proposals as preview cards", async ({ page }) => {
   await expect(draft).toHaveValue("Unsent draft");
   await expect(cards).toHaveCount(0);
   expect(problems.filter((p) => !p.includes("401"))).toEqual([]);
+});
+
+test("Chat warns before Start and lets the operator retry a declined session", async ({ page }) => {
+  test.skip(!!LIVE_TOKEN, "dispatch is answered here, from fixtures only");
+  problems = await serve(page);
+  let dispatches = 0;
+  const actions = `${API}/repos/cgwalters-forge/tracker/actions`;
+  await page.route(`${actions}/workflows/supervisor.yml/runs?**`, (route) => route.fulfill({ json: { workflow_runs: [] } }));
+  await page.route(`${actions}/workflows/supervisor.yml/dispatches`, (route) => route.fulfill({ json: { workflow_run_id: 100 + ++dispatches } }));
+  const run = { run_attempt: 1, event: "workflow_dispatch", display_title: "supervisor" };
+  await page.route(`${actions}/runs/101`, (route) => route.fulfill({ json: { ...run, id: 101, status: "completed", conclusion: "failure" } }));
+  await page.route(`${actions}/runs/101/attempts/1/jobs?**`, (route) => route.fulfill({ json: { jobs: [{ name: "health", steps: [{ name: "Fail a manual prompt the trigger declined", conclusion: "failure" }] }] } }));
+  await page.goto("#inbox");
+  await page.locator(".signin input[type=password]").fill(FIXTURE_TOKEN);
+  await page.locator(".signin button[type=submit]").click();
+  const more = page.getByRole("button", { name: "More", exact: true });
+  await more.click();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator("#writes").click();
+  await expect(page.locator("#writes")).toHaveText("Writes enabled · Make read-only");
+  await more.click();
+  await page.getByRole("button", { name: "Start a chat", exact: true }).first().click();
+  const chat = page.getByRole("region", { name: "Session chat" });
+  await expect(chat.getByText("This chat is public.", { exact: false })).toBeVisible();
+  await chat.getByRole("button", { name: "Start session", exact: true }).click();
+  await expect(chat.locator(".chat-status")).toContainText("The supervisor declined this chat", { timeout: 10_000 });
+  await screenshot(page, "chat-declined");
+  await chat.getByRole("button", { name: "Start again", exact: true }).click();
+  await expect.poll(() => dispatches).toBe(2);
+  expect(problems).toEqual([]);
 });
