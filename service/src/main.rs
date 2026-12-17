@@ -51,7 +51,8 @@ The GitHub token, which needs only read access, comes from one of:
                             an Octo STS exchange of the service-account
                             token in PATH (audience octo-sts.dev) for an
                             installation token, under trust policy NAME
-  (none of these)           `gh auth token`, for local runs
+  (none of these)           $GH_TOKEN, then $GITHUB_TOKEN, then
+                            `gh auth token`, for local and container runs
 
 A Forgejo section, off unless --forgejo-url is given, reads with GETs:
 
@@ -240,9 +241,14 @@ fn parse_args(
     }))
 }
 
-fn token_source(config: TokenConfig) -> Result<TokenSource> {
+/// The configured source, else the environment's `env` or `gh`'s token.
+fn token_source(
+    config: TokenConfig,
+    env: impl Fn(&str) -> Option<String>,
+    gh: impl FnOnce() -> Result<String>,
+) -> Result<TokenSource> {
     Ok(match config {
-        TokenConfig::Gh => TokenSource::gh()?,
+        TokenConfig::Gh => TokenSource::local(env, gh)?,
         TokenConfig::File(path) => TokenSource::File(path),
         TokenConfig::OctoSts {
             scope,
@@ -407,7 +413,11 @@ async fn main() -> Result<()> {
         Some(path) => Some(acp::Bridge::load(&path).await?),
         None => None,
     };
-    let token = Arc::new(token_source(args.token)?);
+    let token = Arc::new(token_source(
+        args.token,
+        |name| std::env::var(name).ok(),
+        token::gh_auth_token,
+    )?);
     let board = match args.board_config {
         Some(path) => Some(board::Reader::new(&path, token.clone()).await?),
         None => None,
@@ -547,6 +557,64 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<Args>> {
         parse_env(args, None)
+    }
+
+    #[test]
+    fn token_source_order() {
+        let file = || TokenConfig::File("f".into());
+        let sts = || TokenConfig::OctoSts {
+            scope: "o".into(),
+            identity: "i".into(),
+            token_file: "s".into(),
+        };
+        let both = [("GH_TOKEN", "gh-env"), ("GITHUB_TOKEN", "github-env")];
+        type Env<'a> = &'a [(&'a str, &'a str)];
+        // (configured, environment, `gh auth token`, the source or error)
+        let cases: [(TokenConfig, Env, Option<&str>, &str); 8] = [
+            (file(), &both, Some("gh"), "file f"),
+            (sts(), &both, Some("gh"), "octo-sts"),
+            (TokenConfig::Gh, &both, Some("gh"), "fixed gh-env"),
+            (TokenConfig::Gh, &both[1..], Some("gh"), "fixed github-env"),
+            (
+                TokenConfig::Gh,
+                &[("GH_TOKEN", ""), ("GITHUB_TOKEN", "github-env")],
+                Some("gh"),
+                "fixed github-env",
+            ),
+            (
+                TokenConfig::Gh,
+                &[("GH_TOKEN", " "), ("GITHUB_TOKEN", "")],
+                Some("gh"),
+                "fixed gh",
+            ),
+            (TokenConfig::Gh, &[], Some("gh"), "fixed gh"),
+            (
+                TokenConfig::Gh,
+                &[("GH_TOKEN", "")],
+                None,
+                "no GitHub token: give --github-token-file (or $GITHUB_TOKEN_FILE), \
+                 the --octo-sts-* options, $GH_TOKEN or $GITHUB_TOKEN, \
+                 or log in with `gh auth login`: gh failed",
+            ),
+        ];
+        for (config, env, gh, want) in cases {
+            let got = token_source(
+                config,
+                |name| {
+                    env.iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, v)| v.to_string())
+                },
+                || gh.map(str::to_owned).context("gh failed"),
+            );
+            let got = match got {
+                Ok(TokenSource::Fixed(t)) => format!("fixed {t}"),
+                Ok(TokenSource::File(p)) => format!("file {}", p.display()),
+                Ok(TokenSource::OctoSts(_)) => "octo-sts".to_owned(),
+                Err(e) => format!("{e:#}"),
+            };
+            assert_eq!(got, want, "{env:?}");
+        }
     }
 
     #[test]

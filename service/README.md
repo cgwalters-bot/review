@@ -120,7 +120,8 @@ only when starting the service does not change its reported identity.
     cargo run --manifest-path service/Cargo.toml -- --listen 127.0.0.1:8080
 
 and open http://127.0.0.1:8080. Without a token source it uses
-`gh auth token`; the token needs only read access.
+`$GH_TOKEN`, `$GITHUB_TOKEN` or `gh auth token`; the token needs only read
+access.
 
 Anyone who can reach the service reads what its token can, so on any
 address but loopback keep it behind a network ACL or an authenticating
@@ -711,14 +712,17 @@ only. Tests reuse the recorded source-state fixtures, never live infra data.
 
 ## Token sources
 
-The token never comes from a flag or environment value, which leak into
-process listings and crash reports. One of:
+The token never comes from a flag, which leaks into process listings. The
+first of:
 
 - `--github-token-file PATH`, or `$GITHUB_TOKEN_FILE`: a file holding the
   token, reread for every request so a rotated Secret takes effect;
 - Octo STS, with `--octo-sts-scope`, `--octo-sts-identity` and
   `--octo-sts-token-file`: see below;
-- neither: `gh auth token`, for local runs.
+- for local and container runs, `$GH_TOKEN`, then `$GITHUB_TOKEN` (an empty
+  or blank one counts as unset), then `gh auth token`. These are read once at
+  startup, so a rotated token needs a restart; deployments should use a
+  file or Octo STS.
 
 ### Octo STS
 
@@ -760,6 +764,15 @@ and the built app; build it from the repository root:
     podman run --read-only --tmpfs /tmp -p 8080:8080 \
       -v ./token:/run/secrets/github-token:ro,Z \
       control-app --github-token-file /run/secrets/github-token
+
+On any machine with a token in `$GH_TOKEN`, the published image runs with
+
+    podman run --rm -p 127.0.0.1:8080:8080 -e GH_TOKEN ghcr.io/cgwalters-forge/control-app:TAG
+
+`-e GH_TOKEN` passes the variable's value without putting it on the command
+line. Keep the `127.0.0.1` in `-p`: anyone who can reach the port reads
+what the token can, and without it podman publishes the port on every
+address.
 
 It runs as UID 65532, listens on 0.0.0.0:8080 by default, writes nothing
 and keeps no state, so it runs with a read-only root filesystem and needs
