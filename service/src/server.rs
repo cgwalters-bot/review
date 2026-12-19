@@ -2,14 +2,15 @@
 //! the built app's static files, plus optional configured ACP attachments.
 
 use std::convert::Infallible;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Result, bail};
 use axum::extract::{Path, Request, State as Extract};
-use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, HOST};
+use axum::http::header::{ALLOW, AsHeaderName, CACHE_CONTROL, HOST, HeaderValue, ORIGIN};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -31,13 +32,108 @@ pub const STATE_EVENT: &str = "state";
 /// How often an idle event stream sends a comment, so proxies keep it open.
 const KEEPALIVE: Duration = Duration::from_secs(20);
 
-/// `allowed_hosts` are the host names, besides localhost and IP
-/// addresses, that requests may name in their Host header.
+const STATE_PATH: &str = "/api/v1/state";
+
 #[cfg(test)]
 pub fn router(state: Shared, static_dir: Option<PathBuf>, allowed_hosts: Vec<String>) -> Router {
-    router_with_acp(state, static_dir, allowed_hosts, None)
+    router_for_mode(state, static_dir, allowed_hosts, None, None)
 }
 
+pub fn router_for_mode(
+    state: Shared,
+    static_dir: Option<PathBuf>,
+    allowed_hosts: Vec<String>,
+    acp: Option<Arc<crate::acp::Bridge>>,
+    tailnet: Option<Tailnet>,
+) -> Router {
+    match tailnet {
+        Some(config) => Router::new()
+            .route(STATE_PATH, get(whole))
+            .with_state(state)
+            .layer(middleware::from_fn_with_state(
+                Arc::new(config),
+                tailnet_read,
+            )),
+        None => router_with_acp(state, static_dir, allowed_hosts, acp),
+    }
+}
+
+const TAILSCALE_USER_LOGIN: &str = "tailscale-user-login";
+
+const SEC_FETCH_SITE: &str = "sec-fetch-site";
+
+pub struct Tailnet {
+    reader: String,
+    host: String,
+    origin: String,
+}
+
+impl Tailnet {
+    pub fn new(reader: String, host: String, listen: SocketAddr) -> Result<Self> {
+        // A client reaching the backend directly could forge Serve's login header.
+        if !listen.ip().is_loopback() {
+            bail!("tailnet mode requires a loopback --listen address");
+        }
+        if reader.is_empty() || !reader.bytes().all(|b| b.is_ascii_graphic() && b != b',') {
+            bail!("--tailnet-reader requires one plain login");
+        }
+        let origin = format!("https://{host}");
+        if !reqwest::Url::parse(&origin)
+            .is_ok_and(|url| url.origin().ascii_serialization() == origin)
+        {
+            bail!("--tailnet-host requires the authority of the canonical HTTPS origin");
+        }
+        Ok(Self {
+            reader,
+            host,
+            origin,
+        })
+    }
+}
+
+fn single_header(headers: &HeaderMap, name: impl AsHeaderName) -> Result<Option<&str>, ()> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.map(HeaderValue::to_str).transpose().map_err(|_| ())
+}
+
+async fn tailnet_read(
+    Extract(config): Extract<Arc<Tailnet>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    // The login excludes other tailnet users. The browser checks reject rebinding
+    // and requests initiated by a foreign page, even on the reader's device.
+    if single_header(headers, TAILSCALE_USER_LOGIN) != Ok(Some(config.reader.as_str()))
+        || single_header(headers, HOST) != Ok(Some(config.host.as_str()))
+        || !single_header(headers, ORIGIN)
+            .is_ok_and(|origin| origin.is_none_or(|o| o == config.origin))
+        || !matches!(
+            single_header(headers, SEC_FETCH_SITE),
+            Ok(None | Some("same-origin" | "none"))
+        )
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Axum's GET routes also dispatch HEAD to the GET handler by default.
+    if req.uri().path() == STATE_PATH && req.method() != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "GET")]).into_response();
+    }
+    let mut response = next.run(req).await;
+    // A cache must not reuse an admitted reader's snapshot for another request.
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `allowed_hosts` are the host names, besides localhost and IP
+/// addresses, that requests may name in their Host header.
 pub fn router_with_acp(
     state: Shared,
     static_dir: Option<PathBuf>,
@@ -47,7 +143,7 @@ pub fn router_with_acp(
     let api = Router::new()
         .route("/healthz", get(health))
         .route("/api/state", get(whole))
-        .route("/api/v1/state", get(whole))
+        .route(STATE_PATH, get(whole))
         .route("/api/repos/{owner}/{repo}", get(repo))
         .route("/api/events", get(events))
         .with_state(state);
@@ -141,11 +237,130 @@ async fn events(Extract(state): Extract<Shared>) -> impl IntoResponse {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use axum::body::{Body, to_bytes};
     use serde_json::Value;
+    use tower::ServiceExt;
 
     use super::*;
     use crate::state::refresh;
     use crate::state::tests::Recorded;
+
+    const READER: &str = "reader@example.invalid";
+
+    const AUTHORITY: &str = "service.example.invalid";
+
+    const ORIGIN_URL: &str = "https://service.example.invalid";
+
+    #[tokio::test]
+    async fn tailnet_serves_the_snapshot_only_to_admitted_gets() {
+        let snapshot = refresh(
+            &Recorded::fixture(),
+            &State::empty(),
+            "2026-11-07T12:00:00Z",
+        )
+        .await;
+        let expected = serde_json::to_value(&snapshot).unwrap();
+        let (_tx, rx) = watch::channel(Arc::new(snapshot));
+        let config = Tailnet::new(
+            READER.into(),
+            AUTHORITY.into(),
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+        )
+        .unwrap();
+        let static_dir = tempfile::tempdir().unwrap();
+        std::fs::write(static_dir.path().join("index.html"), "local UI").unwrap();
+        let app = router_for_mode(
+            rx,
+            Some(static_dir.path().into()),
+            vec!["other.example.invalid".into()],
+            None,
+            Some(config),
+        );
+
+        for (origin, site) in [
+            (None, None),
+            (Some(ORIGIN_URL), Some("same-origin")),
+            (None, Some("none")),
+        ] {
+            let mut req = Request::builder()
+                .uri(STATE_PATH)
+                .header(HOST, AUTHORITY)
+                .header(TAILSCALE_USER_LOGIN, READER);
+            if let Some(origin) = origin {
+                req = req.header(ORIGIN, origin);
+            }
+            if let Some(site) = site {
+                req = req.header(SEC_FETCH_SITE, site);
+            }
+            let response = app
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+        }
+
+        // Replace a single header in an otherwise admitted request.
+        for (name, values) in [
+            (TAILSCALE_USER_LOGIN, &[][..]),
+            (TAILSCALE_USER_LOGIN, &[READER, READER][..]),
+            (TAILSCALE_USER_LOGIN, &["other@example.invalid"]),
+            (TAILSCALE_USER_LOGIN, &["reader@example.invalid.other"]),
+            (
+                TAILSCALE_USER_LOGIN,
+                &["reader@example.invalid,reader@example.invalid"],
+            ),
+            (HOST.as_str(), &[]),
+            (HOST.as_str(), &[AUTHORITY, AUTHORITY]),
+            (HOST.as_str(), &["other.example.invalid"]),
+            (ORIGIN.as_str(), &[ORIGIN_URL, ORIGIN_URL]),
+            (ORIGIN.as_str(), &["https://other.example.invalid"]),
+            (SEC_FETCH_SITE, &["same-origin", "same-origin"]),
+            (SEC_FETCH_SITE, &["same-site"]),
+            (SEC_FETCH_SITE, &["cross-site"]),
+        ] {
+            let mut req = Request::builder()
+                .uri(STATE_PATH)
+                .header(HOST, AUTHORITY)
+                .header(TAILSCALE_USER_LOGIN, READER)
+                .body(Body::empty())
+                .unwrap();
+            req.headers_mut().remove(name);
+            for value in values {
+                req.headers_mut()
+                    .append(name, HeaderValue::from_str(value).unwrap());
+            }
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{name}: {values:?}"
+            );
+        }
+
+        for (method, path, status) in [
+            (Method::POST, STATE_PATH, StatusCode::METHOD_NOT_ALLOWED),
+            (Method::HEAD, STATE_PATH, StatusCode::METHOD_NOT_ALLOWED),
+            (Method::GET, "/healthz", StatusCode::NOT_FOUND),
+            (Method::GET, "/", StatusCode::NOT_FOUND),
+            (Method::GET, "/api/state", StatusCode::NOT_FOUND),
+            (Method::GET, "/api/events", StatusCode::NOT_FOUND),
+            (Method::GET, "/api/acp", StatusCode::NOT_FOUND),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(HOST, AUTHORITY)
+                .header(TAILSCALE_USER_LOGIN, READER)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), status, "{method} {path}");
+        }
+    }
 
     async fn serve(rx: Shared, static_dir: Option<PathBuf>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
