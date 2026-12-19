@@ -59,8 +59,15 @@ manifests outside this repository, pin the release image by digest. Stop the
 old pod before starting its replacement. As the reader, check the tag and
 commit in `/api/v1/state` through Serve. Roll back by restoring the previous digest.
 
-Start with only `GET /api/v1/state` in the opt-in router, returning the existing
-snapshot. Don't expose the general router, UI, ACP or any write token yet.
+The opt-in router serves only `GET /api/v1/state`, returning the existing
+snapshot. Start the service with `--tailnet-reader <reader-login>`,
+`--tailnet-host <service-name>` and `--listen <loopback-address>:<port>`.
+Set `--tailnet-host` to the exact `Host` Serve forwards, using the authority
+of the browser's HTTPS origin (no scheme, path or default port). Both tailnet
+options are required; without them, the existing router is unchanged.
+Tailnet mode serves no UI and refuses `--acp-config`; it does not change
+the token source.
+
 Offline router tests with a fixture snapshot should admit one matching login
 and reject missing, duplicate or different logins, a wrong Host, a foreign
 Origin and a cross-site fetch. Check that POST and unlisted paths cannot reach

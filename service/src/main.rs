@@ -35,6 +35,8 @@ seconds and serve it read-only: /api/state, /api/repos/OWNER/REPO,
   --listen ADDR            where to listen (default 0.0.0.0:8080)
   --allow-host NAME        a host name requests may use besides localhost
                            and IP addresses, such as the proxy's; repeatable
+  --tailnet-reader LOGIN   serve only GET /api/v1/state via Tailscale Serve;
+  --tailnet-host AUTHORITY requires both options and loopback --listen
   --static DIR             the built app to serve (default dist)
   --interval SECONDS       refresh period, 30 to 3600 (default 60)
   --board-config PATH      opt in to one bounded board-forge preview per refresh
@@ -98,6 +100,7 @@ enum TokenConfig {
 struct Args {
     listen: SocketAddr,
     allowed_hosts: Vec<String>,
+    tailnet: Option<server::Tailnet>,
     static_dir: PathBuf,
     interval: Duration,
     token: TokenConfig,
@@ -115,6 +118,7 @@ fn parse_args(
 ) -> Result<Option<Args>> {
     let mut listen = DEFAULT_LISTEN.to_owned();
     let mut allowed_hosts = Vec::new();
+    let (mut tailnet_reader, mut tailnet_host) = (None, None);
     let mut static_dir = PathBuf::from(DEFAULT_STATIC);
     let mut interval = DEFAULT_INTERVAL_SECS;
     let mut token_file = token_file_env.filter(|f| !f.is_empty());
@@ -148,6 +152,8 @@ fn parse_args(
         match flag.as_str() {
             "--listen" => listen = value,
             "--allow-host" => allowed_hosts.push(value),
+            "--tailnet-reader" => tailnet_reader = Some(value),
+            "--tailnet-host" => tailnet_host = Some(value),
             "--static" => static_dir = value.into(),
             "--board-config" => board_config = Some(value.into()),
             "--board-once" => {
@@ -186,6 +192,16 @@ fn parse_args(
     let listen = listen
         .parse()
         .with_context(|| format!("--listen {listen:?} is not an address and port"))?;
+    let tailnet = match (tailnet_reader, tailnet_host) {
+        (None, None) => None,
+        (Some(reader), Some(host)) => {
+            if acp_config.is_some() {
+                bail!("tailnet mode does not accept --acp-config");
+            }
+            Some(server::Tailnet::new(reader, host, listen)?)
+        }
+        _ => bail!("tailnet mode needs both --tailnet-reader and --tailnet-host"),
+    };
     let token = match (sts_scope, sts_identity, sts_token_file) {
         (None, None, None) => match token_file {
             Some(f) => TokenConfig::File(f.into()),
@@ -230,6 +246,7 @@ fn parse_args(
     Ok(Some(Args {
         listen,
         allowed_hosts,
+        tailnet,
         static_dir,
         interval: Duration::from_secs(interval),
         token,
@@ -454,7 +471,7 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
-    if !args.static_dir.is_dir() {
+    if args.tailnet.is_none() && !args.static_dir.is_dir() {
         println!(
             "control-app: {} is not a directory; build the app (npm run build) to serve it",
             args.static_dir.display()
@@ -486,7 +503,13 @@ async fn main() -> Result<()> {
     println!("control-app: serving http://{}", args.listen);
     axum::serve(
         listener,
-        server::router_with_acp(rx, Some(args.static_dir), args.allowed_hosts, acp),
+        server::router_for_mode(
+            rx,
+            Some(args.static_dir),
+            args.allowed_hosts,
+            acp,
+            args.tailnet,
+        ),
     )
     .with_graceful_shutdown(async move {
         if let Err(e) = shutdown.await {
@@ -557,6 +580,40 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<Args>> {
         parse_env(args, None)
+    }
+
+    #[test]
+    fn tailnet_requires_both_settings_and_loopback() {
+        let reader = "--tailnet-reader=reader@example.invalid";
+        let host = "--tailnet-host=service.example.invalid";
+        let loopback = format!("--listen={}:0", std::net::Ipv4Addr::LOCALHOST);
+        let ipv6_loopback = format!("--listen=[{}]:0", std::net::Ipv6Addr::LOCALHOST);
+        assert!(parse(&[]).unwrap().unwrap().tailnet.is_none());
+        for listen in [&loopback, &ipv6_loopback] {
+            assert!(
+                parse(&[reader, host, listen])
+                    .unwrap()
+                    .unwrap()
+                    .tailnet
+                    .is_some()
+            );
+        }
+        let non_loopback = format!("--listen=[{}]:0", std::net::Ipv6Addr::UNSPECIFIED);
+        for args in [
+            &[reader, host][..], // The default listener is not loopback.
+            &[reader, host, non_loopback.as_str()],
+            &[reader, &loopback],
+            &[host, &loopback],
+            &[reader, host, &loopback, "--acp-config=sessions.json"],
+            &["--tailnet-reader=reader,other", host, &loopback],
+            &[
+                reader,
+                "--tailnet-host=service.example.invalid/path",
+                &loopback,
+            ],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
